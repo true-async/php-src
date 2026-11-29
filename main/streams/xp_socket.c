@@ -217,6 +217,9 @@ static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
 		 * then poll for data. */
 		if (!dont_wait || MSG_DONTWAIT == 0) {
 			php_sock_stream_wait_for_data(stream, sock, has_buffered_data);
+			if (UNEXPECTED(sock->is_closing)) {
+				return -1;
+			}
 			if (sock->timeout_event) {
 				/* It is ok to timeout if there is any data buffered so return 0, otherwise -1. */
 				return has_buffered_data ? 0 : -1;
@@ -245,7 +248,6 @@ static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
 }
 
 
-#ifdef PHP_WIN32
 /* Whether the socket is in the listening state. Returns false when the state
  * cannot be read, which keeps the caller on its existing path. */
 static bool php_sockop_is_listening(php_socket_t socket)
@@ -259,7 +261,6 @@ static bool php_sockop_is_listening(php_socket_t socket)
 
 	return accepting != 0;
 }
-#endif
 
 static int php_sockop_close(php_stream *stream, int close_handle)
 {
@@ -271,6 +272,11 @@ static int php_sockop_close(php_stream *stream, int close_handle)
 	if (!sock) {
 		return 0;
 	}
+
+	/* A close deferred behind parked operations runs after the last of them
+	 * has left; the closing mark would make the Windows linger wait below
+	 * return at once. The wake further down sets it again for a waiting select. */
+	sock->is_closing = 0;
 
 	if (close_handle) {
 
@@ -322,6 +328,11 @@ static int php_sockop_close(php_stream *stream, int close_handle)
 			}
 		}
 	}
+
+	/* No operation is parked in here any more, but a stream_select()
+	 * may be: it holds the handle, not a pin. Without the wake it would sleep
+	 * on a descriptor that stays open for as long as it sleeps. */
+	network_async_wake_stream_socket(sock);
 
 	/* Dispose proxies first — they hold references to poll_event.
 	 * Must happen after the await above which may create new proxies. */
@@ -605,6 +616,28 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 			}
 
 			break;
+
+		case PHP_STREAM_OPTION_ASYNC_SHUTDOWN:
+			/* Closed while operations of other coroutines are parked on the
+			 * socket. They are woken and fail; the descriptor is closed by
+			 * php_sockop_close() once they have left. */
+			network_async_wake_stream_socket(sock);
+
+			/* Not for a handle the caller keeps. A synchronous (persistent)
+			 * socket waits in a plain poll on the descriptor, which no proxy
+			 * reaches: shutting it down ends that poll. A listening socket
+			 * stays bound until the descriptor is closed, after the acceptors
+			 * have left; shut down, it leaves the listening state at once, and
+			 * the address can be bound again with SO_REUSEADDR. */
+			if (value && sock->socket != SOCK_ERR
+					&& (sock->is_sync || php_sockop_is_listening(sock->socket))) {
+				shutdown(sock->socket, SHUT_RDWR);
+			}
+
+			if (ptrparam != NULL) {
+				*(int *) ptrparam = 0;
+			}
+			return PHP_STREAM_OPTION_RETURN_OK;
 
 		case PHP_STREAM_OPTION_DETACH_ASYNC_IO:
 			if (!sock) {
@@ -1317,6 +1350,7 @@ static inline int php_tcp_sockop_accept(php_stream *stream, php_netstream_data_t
 		clisockdata->read_event = NULL;
 		clisockdata->write_event = NULL;
 		clisockdata->nonblocking_applied = false;
+		clisockdata->is_closing = 0;
 #ifdef __linux__
 		/* O_NONBLOCK is not inherited on Linux */
 		clisockdata->is_blocked = true;

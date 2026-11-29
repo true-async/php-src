@@ -387,7 +387,10 @@ struct _php_netstream_data_t	{
 	zend_async_poll_proxy_t *write_event;
 	unsigned nonblocking_applied:1;
 	unsigned is_sync:1;
-	unsigned _reserved:30;
+	/* Closed by another coroutine while operations may be parked on the socket:
+	 * no wait starts on it any more, and the ones in progress fail with EBADF. */
+	unsigned is_closing:1;
+	unsigned _reserved:29;
 };
 PHPAPI extern const php_stream_ops php_stream_socket_ops;
 extern const php_stream_ops php_stream_generic_socket_ops;

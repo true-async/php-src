@@ -154,6 +154,13 @@ static int php_gziop_set_option(php_stream *stream, int option, int value, void 
 		case PHP_STREAM_OPTION_LOCKING:
 		case PHP_STREAM_OPTION_META_DATA_API:
 			return self->stream->ops->set_option(self->stream, option, value, ptrparam);
+		case PHP_STREAM_OPTION_ASYNC_SHUTDOWN:
+			/* A coroutine parked in gzread() waits on the inner stream: wake it
+			 * there. The inner stream itself is closed with this one, later. */
+			if (self->stream->ops->set_option == NULL) {
+				return PHP_STREAM_OPTION_RETURN_NOTIMPL;
+			}
+			return self->stream->ops->set_option(self->stream, option, value, ptrparam);
 		default:
 			break;
 	}

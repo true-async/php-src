@@ -257,6 +257,12 @@ ZEND_API int network_async_await_stream_socket(php_netstream_data_t *netdata, as
 		return -1;
 	}
 
+	/* The stream is being closed; nothing may park on it any more. */
+	if (UNEXPECTED(netdata->is_closing)) {
+		errno = EBADF;
+		return -1;
+	}
+
 	zend_ulong async_events = poll2_events_to_async(events);
 
 	// Convert timeval timeout to milliseconds for async waker.
@@ -318,11 +324,37 @@ ZEND_API int network_async_await_stream_socket(php_netstream_data_t *netdata, as
 	const int result = Z_LVAL(coroutine->waker->result);
 	zend_async_waker_clean(coroutine);
 
+	/* Woken by the close, not by the descriptor. netdata is pinned
+	 * by the operation this wait belongs to. */
+	if (UNEXPECTED(netdata->is_closing)) {
+		errno = EBADF;
+		return -1;
+	}
+
 	// Return appropriate values:
 	// 1 = socket event occurred (success)
 	// 0 = timeout occurred
 	// -1 = error (handled above for exceptions)
 	return result;
+}
+
+/* Contract in network_async.h. */
+ZEND_API void network_async_wake_stream_socket(php_netstream_data_t *netdata)
+{
+	netdata->is_closing = 1;
+
+	zend_async_poll_proxy_t *const proxies[2] = { netdata->read_event, netdata->write_event };
+
+	for (int i = 0; i < 2; i++) {
+		zend_async_poll_proxy_t *proxy = proxies[i];
+
+		if (proxy != NULL && proxy->base.callbacks.length > 0) {
+			async_poll_event triggered = ASYNC_DISCONNECT;
+
+			proxy->triggered_events = triggered;
+			ZEND_ASYNC_CALLBACKS_NOTIFY(&proxy->base, &triggered, NULL);
+		}
+	}
 }
 ///////////////////////////////////////////////////////////////
 /// Poll2 Emulation for Async Context
@@ -878,7 +910,8 @@ cleanup:
 
 typedef struct async_stream_callback_s {
 	zend_coroutine_event_callback_t callback;
-	php_stream *stream;
+	/* The handle, not the stream: fclose() frees the stream while this waits. */
+	zend_resource *res;
 	zend_async_poll_event_t *event;
 	async_poll_event events;
 	zval key;  // Original array key (string or numeric)
@@ -900,11 +933,10 @@ static void async_stream_callback_dispose(zend_async_event_callback_t *base, zen
 		ZVAL_UNDEF(&callback->key);
 
 		// Release php stream reference
-		if (callback->stream) {
-			zval z_stream;
-			php_stream_to_zval(callback->stream, &z_stream);
-			callback->stream = NULL;
-			zval_ptr_dtor(&z_stream);
+		if (callback->res) {
+			zend_resource *res = callback->res;
+			callback->res = NULL;
+			zend_list_delete(res);
 		}
 
 		callback->prev_dispose(base, event);
@@ -953,19 +985,29 @@ static void async_stream_callback_resolve(
 
 		zend_async_poll_proxy_t *poll_event = (zend_async_poll_proxy_t *)event;
 
+		async_poll_event triggered = poll_event->triggered_events;
+
+		/* A stream closed while this waited is reported ready, as a disconnected
+		 * descriptor is: the caller's next read or write fails and it drops the
+		 * stream. Left out instead, it would look like a timeout, and a loop
+		 * without one would spin on the same set. */
+		if (zend_rsrc_list_get_rsrc_type(stream_callback->res) == NULL) {
+			triggered = stream_callback->events & (ASYNC_READABLE | ASYNC_WRITABLE);
+		}
+
 		// Immediately add ready stream to appropriate result array with preserved key
 		zval stream_zval;
-		php_stream_to_zval(stream_callback->stream, &stream_zval);
+		ZVAL_RES(&stream_zval, stream_callback->res);
 
-		if (stream_callback->read_streams != NULL && poll_event->triggered_events & ASYNC_READABLE) {
+		if (stream_callback->read_streams != NULL && triggered & ASYNC_READABLE) {
 			add_stream_to_array(stream_callback->read_streams, &stream_callback->key, &stream_zval);
 		}
 
-		if (stream_callback->write_streams != NULL && poll_event->triggered_events & ASYNC_WRITABLE) {
+		if (stream_callback->write_streams != NULL && triggered & ASYNC_WRITABLE) {
 			add_stream_to_array(stream_callback->write_streams, &stream_callback->key, &stream_zval);
 		}
 
-		if (stream_callback->except_streams != NULL && poll_event->triggered_events & ASYNC_PRIORITIZED) {
+		if (stream_callback->except_streams != NULL && triggered & ASYNC_PRIORITIZED) {
 			add_stream_to_array(stream_callback->except_streams, &stream_callback->key, &stream_zval);
 		}
 
@@ -1027,7 +1069,7 @@ static zend_always_inline bool process_stream_array(
 		callback->callback.coroutine = coroutine;
 		callback->callback.base.ref_count = 0;
 		callback->callback.base.callback = async_stream_callback_resolve;
-		callback->stream = stream;
+		callback->res = Z_RES_P(z_stream);
 		callback->event = poll_event;
 		callback->events = events;
 		// Save references to result arrays
