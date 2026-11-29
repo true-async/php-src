@@ -39,6 +39,8 @@ ZEND_API int network_async_connect_socket(php_netstream_data_t *netdata, php_soc
 		const struct sockaddr *addr, socklen_t addrlen, int asynchronous,
 		struct timeval *timeout, zend_string **error_string, int *error_code);
 
+ZEND_API void network_async_close_connect_socket(php_netstream_data_t *netdata);
+
 ZEND_API int php_network_getaddrinfo_async(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res);
 ZEND_API struct hostent* php_network_gethostbyname_async(const char *name);
 ZEND_API zend_string* php_network_gethostbyaddr_async(const char *ip);

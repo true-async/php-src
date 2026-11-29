@@ -1128,9 +1128,10 @@ php_socket_t php_network_connect_socket_to_host_ex(const char *host, unsigned sh
 					error_string, error_code);
 
 			if (UNEXPECTED(n == -1)) {
-				sock = -1;
-				netdata->socket = -1;
-				fatal = 1;
+				network_async_close_connect_socket(netdata);
+				sock = SOCK_ERR;
+				/* A cancelled coroutine stops here; a refused or unreachable address moves on to the next. */
+				fatal = EG(exception) != NULL;
 			}
 		} else {
 			n = php_network_connect_socket(sock, sa, socklen, asynchronous,
@@ -1170,7 +1171,9 @@ php_socket_t php_network_connect_socket_to_host_ex(const char *host, unsigned sh
 		}
 #endif
 
-		closesocket(sock);
+		if (sock != SOCK_ERR) {
+			closesocket(sock);
+		}
 	}
 	sock = -1;
 

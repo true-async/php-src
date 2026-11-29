@@ -1393,6 +1393,47 @@ ok:
 	return ret;
 }
 
+/**
+ * Closes the socket of a connect attempt that failed, with the events built on it, so that netdata can take
+ * the socket of the next address. The descriptor is closed at once, not handed to the event loop as
+ * php_sockop_close() does: a local port bound for this attempt has to be free for the next one's bind().
+ */
+ZEND_API void network_async_close_connect_socket(php_netstream_data_t *netdata)
+{
+	if (netdata->socket == SOCK_ERR) {
+		return;
+	}
+
+	/* Proxies first: they hold references to poll_event. */
+	if (netdata->read_event) {
+		netdata->read_event->base.dispose(&netdata->read_event->base);
+		netdata->read_event = NULL;
+	}
+
+	if (netdata->write_event) {
+		netdata->write_event->base.dispose(&netdata->write_event->base);
+		netdata->write_event = NULL;
+	}
+
+	/* libuv allows closing a descriptor right after uv_poll_stop(), even if a reference held elsewhere
+	 * keeps the handle itself alive. */
+	if (netdata->poll_event) {
+		zend_async_event_t *const poll_event = &netdata->poll_event->base;
+
+		/* A single stop() only drops one loop reference; the handle must leave the loop now. */
+		if (poll_event->loop_ref_count > 1) {
+			poll_event->loop_ref_count = 1;
+		}
+
+		poll_event->stop(poll_event);
+		poll_event->dispose(poll_event);
+		netdata->poll_event = NULL;
+	}
+
+	closesocket(netdata->socket);
+	netdata->socket = SOCK_ERR;
+}
+
 ///////////////////////////////////////////////////////////////
 /// DNS API Implementation
 ///////////////////////////////////////////////////////////////
