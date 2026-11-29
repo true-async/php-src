@@ -150,6 +150,26 @@ static int php_bz2iop_flush(php_stream *stream)
 	struct php_bz2_stream_data_t *self = (struct php_bz2_stream_data_t *)stream->abstract;
 	return BZ2_bzflush(self->bz_file);
 }
+
+static int php_bz2iop_set_option(php_stream *stream, int option, int value, void *ptrparam)
+{
+	struct php_bz2_stream_data_t *self = (struct php_bz2_stream_data_t *)stream->abstract;
+
+	if (option != PHP_STREAM_OPTION_ASYNC_SHUTDOWN || self->stream_res == NULL) {
+		return PHP_STREAM_OPTION_RETURN_NOTIMPL;
+	}
+
+	/* A coroutine parked in a read waits on the inner stream: wake it there.
+	 * The inner stream itself is closed with this one, later. */
+	php_stream *inner = zend_fetch_resource2(
+			self->stream_res, NULL, php_file_le_stream(), php_file_le_pstream());
+
+	if (inner == NULL || inner->ops->set_option == NULL) {
+		return PHP_STREAM_OPTION_RETURN_NOTIMPL;
+	}
+
+	return inner->ops->set_option(inner, option, value, ptrparam);
+}
 /* }}} */
 
 const php_stream_ops php_stream_bz2io_ops = {
@@ -159,7 +179,7 @@ const php_stream_ops php_stream_bz2io_ops = {
 	NULL, /* seek */
 	NULL, /* cast */
 	NULL, /* stat */
-	NULL  /* set_option */
+	php_bz2iop_set_option
 };
 
 /* {{{ Bzip2 stream openers */

@@ -668,6 +668,12 @@ PHPAPI void php_stream_wrapper_error(
 PHPAPI void php_stream_error(const php_stream *stream, const char *docref, int severity,
 		bool terminating, zend_enum_StreamErrorCode code, const char *fmt, ...)
 {
+	/* Closed by another coroutine under this operation; the caller
+	 * reports the failure by its return value, as a file or a pipe does. */
+	if (UNEXPECTED(stream->pending_free)) {
+		return;
+	}
+
 	va_list args;
 	va_start(args, fmt);
 
