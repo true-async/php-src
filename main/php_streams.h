@@ -551,6 +551,14 @@ END_EXTERN_C()
  * The stream becomes synchronous-only. No parameters. */
 #define PHP_STREAM_OPTION_DETACH_ASYNC_IO		18
 
+/* php_stream_free() asks this of a stream closed while operations of other
+ * coroutines are parked inside it; the wrapper's close and the free come later,
+ * at the last of them leaving. The wrapper releases what it can now and wakes
+ * the parked operations so that they fail. A wrapper over an inner stream
+ * forwards the option to it. value: close_handle; ptrparam: int* receiving
+ * the close result, may be NULL. */
+#define PHP_STREAM_OPTION_ASYNC_SHUTDOWN		19
+
 #define PHP_STREAM_OPTION_RETURN_OK			 0 /* option set OK */
 #define PHP_STREAM_OPTION_RETURN_ERR		-1 /* problem setting option */
 #define PHP_STREAM_OPTION_RETURN_NOTIMPL	-2 /* underlying stream does not implement; streams can handle it instead */

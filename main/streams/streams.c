@@ -32,6 +32,7 @@
 #include <stddef.h>
 #include <fcntl.h>
 #include "php_streams_int.h"
+#include "zend_exceptions.h"
 
 /* {{{ resource and registration code */
 /* Global wrapper hash, copied to FG(stream_wrappers) on registration of volatile wrapper */
@@ -88,12 +89,90 @@ struct _php_stream_buffer_lock {
 typedef struct {
 	php_stream_buffer_lock_t sides[2];
 	uint8_t live;
+	/* Operation pins (see stream_pin()). They live in the block, not in
+	 * php_stream: the block of a persistent stream is dropped at request end,
+	 * and a pin a bailout left behind goes with it. */
+	bool finalizing;
+	uint32_t pins;
+	int close_options;
+	php_stream *stream;
 } php_stream_buffer_block_t;
 
 static php_stream_buffer_block_t *stream_buffer_block_of(const php_stream_buffer_lock_t *side)
 {
 	return (php_stream_buffer_block_t *) ((char *) side - side->rank * sizeof(php_stream_buffer_lock_t));
 }
+
+#define STREAM_IN_FREE_DEFERRED 1
+#define STREAM_IN_FREE_DEAD 3
+
+static int le_stream_tombstone = -1;
+static php_stream_buffer_block_t *stream_buffer_block_create(php_stream *stream);
+static int stream_free_finish(php_stream *stream);
+static int stream_free_tail(php_stream *stream, int close_options, int preserve_handle, int release_cast,
+		int flush_result, php_stream_context *context);
+
+static zend_always_inline bool stream_in_coroutine(void)
+{
+	return !ZEND_ASYNC_IS_OFF && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT && ZEND_ASYNC_CURRENT_COROUTINE != NULL;
+}
+
+static zend_always_inline uint32_t stream_pins(const php_stream *stream)
+{
+	return stream->buffer_lock != NULL
+			? stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)->pins : 0;
+}
+
+/* An operation that may park holds a pin: php_stream_free() then leaves
+ * ops->close and the free to the last unpin. */
+static void stream_pin(php_stream *stream)
+{
+	php_stream_buffer_block_t *block = stream->buffer_lock != NULL
+			? stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)
+			: stream_buffer_block_create(stream);
+
+	block->pins++;
+}
+
+/* After this the stream may be gone, or a closed shell kept by its resource. */
+static void stream_unpin(php_stream *stream)
+{
+	php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+
+	ZEND_ASSERT(block->pins > 0);
+
+	if (--block->pins == 0 && stream->pending_free && !block->finalizing) {
+		stream_free_finish(stream);
+	}
+}
+
+static ssize_t stream_dead_write(php_stream *stream, const char *buf, size_t count)
+{
+	return -1;
+}
+
+static ssize_t stream_dead_read(php_stream *stream, char *buf, size_t count)
+{
+	return -1;
+}
+
+static int stream_dead_close(php_stream *stream, int close_handle)
+{
+	return 0;
+}
+
+static int stream_dead_flush(php_stream *stream)
+{
+	return -1;
+}
+
+/* What a closed shell answers to a caller that still holds the pointer. */
+static const php_stream_ops php_stream_dead_ops = {
+	stream_dead_write, stream_dead_read,
+	stream_dead_close, stream_dead_flush,
+	"closed",
+	NULL, NULL, NULL, NULL,
+};
 
 /* Closes both sides in one sequence that cannot suspend: a coroutine holding
  * or waiting for either learns the stream is gone, and stream_buffer_lock()
@@ -363,6 +442,11 @@ PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 		return 1;
 	}
 
+	/* The close is already under way, or done and only the shell is left. */
+	if (UNEXPECTED(stream->pending_free)) {
+		return 1;
+	}
+
 	context = PHP_STREAM_CONTEXT(stream);
 
 	if ((stream->flags & PHP_STREAM_FLAG_NO_CLOSE) ||
@@ -444,16 +528,88 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 		flush_result = 0;
 	}
 
+	/* Another coroutine is inside an operation on this stream. The
+	 * wrapper's close and the free wait for the last of them to leave. */
+	const bool defer = (close_options & PHP_STREAM_FREE_CLOSE) == PHP_STREAM_FREE_CLOSE
+			&& stream_pins(stream) > 0
+			&& !ZEND_ASYNC_IS_OFF
+			&& !(EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN);
+	/* The handle that other zvals still hold; it keeps the closed shell. */
+	zend_resource *shell_res = NULL;
+
 	/* If not called from the resource dtor, remove the stream from the resource list. */
 	if ((close_options & PHP_STREAM_FREE_RSRC_DTOR) == 0 && stream->res) {
 		/* Close resource, but keep it in resource list */
 		zend_list_close(stream->res);
 		if ((close_options & PHP_STREAM_FREE_KEEP_RSRC) == 0) {
+			if (defer && GC_REFCOUNT(stream->res) > 1) {
+				shell_res = stream->res;
+				GC_ADDREF(shell_res);
+			}
 			/* Completely delete zend_resource, if not referenced */
 			zend_list_delete(stream->res);
 			stream->res = NULL;
+		} else if (defer) {
+			shell_res = stream->res;
+			GC_ADDREF(shell_res);
 		}
+	} else if (defer && stream->res && GC_REFCOUNT(stream->res) > 0) {
+		/* zend_list_close() on a handle that is still referenced. */
+		shell_res = stream->res;
+		GC_ADDREF(shell_res);
 	}
+
+	if (defer) {
+		php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+
+		block->close_options = close_options | (preserve_handle ? PHP_STREAM_FREE_PRESERVE_HANDLE : 0);
+		stream->pending_free = 1;
+
+		/* pfsockopen() must not find this stream while the close waits for its
+		 * operations: it would take a reference to a shell nobody releases. */
+		if (stream->is_persistent && (close_options & PHP_STREAM_FREE_PERSISTENT)) {
+			zend_hash_apply_with_argument(&EG(persistent_list), _php_stream_free_persistent, stream);
+		}
+
+		if (shell_res != NULL) {
+			shell_res->type = le_stream_tombstone;
+			shell_res->ptr = stream;
+		}
+		stream->res = shell_res;
+
+		/* Watchers must unregister while the fd is still open */
+		if (stream->poll_watchers) {
+			php_io_poll_stream_notify_close(stream);
+		}
+
+		/* The wrapper releases what it can now and wakes the operations parked in it. */
+		ret = 0;
+		if (stream->ops->set_option) {
+			int early_ret = 0;
+
+			if (stream->ops->set_option(stream, PHP_STREAM_OPTION_ASYNC_SHUTDOWN, preserve_handle ? 0 : 1, &early_ret)
+					== PHP_STREAM_OPTION_RETURN_OK) {
+				ret = early_ret;
+			}
+		}
+
+		if (!ret) {
+			ret = flush_result;
+		}
+
+		return ret;
+	}
+
+	return stream_free_tail(stream, close_options, preserve_handle, release_cast, flush_result, context);
+}
+/* }}} */
+
+/* The destructive half of php_stream_free(): nobody is inside the wrapper. */
+static int stream_free_tail(php_stream *stream, int close_options, int preserve_handle, int release_cast,
+		int flush_result, php_stream_context *context)
+{
+	int ret = 1;
+	zend_resource *shell_res = stream->pending_free ? stream->res : NULL;
 
 	if (close_options & PHP_STREAM_FREE_CALL_DTOR) {
 		if (release_cast && stream->fclose_stdiocast == PHP_STREAM_FCLOSE_FOPENCOOKIE) {
@@ -465,6 +621,14 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 				Let's let the cookie code clean it all up.
 			 */
 			stream->in_free = 0;
+			/* The cookie closer re-enters php_stream_free(). */
+			if (shell_res != NULL) {
+				shell_res->type = -1;
+				shell_res->ptr = NULL;
+				stream->res = NULL;
+				zend_list_delete(shell_res);
+			}
+			stream->pending_free = 0;
 			ret = fclose(stream->stdiocast);
 			if (!ret) {
 				ret = flush_result;
@@ -481,11 +645,7 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 		if (!ret) {
 			ret = flush_result;
 		}
-		/* When ops->close set stream->pending_free, it kept the abstract
-		 * alive for a parked coroutine to finalize; do not clear abstract. */
-		if (!stream->pending_free) {
-			stream->abstract = NULL;
-		}
+		stream->abstract = NULL;
 
 		/* tidy up any FILE* that might have been fdopened */
 		if (release_cast && stream->fclose_stdiocast == PHP_STREAM_FCLOSE_FDOPEN && stream->stdiocast) {
@@ -528,9 +688,7 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 			pefree(stream->error_list, stream->is_persistent);
 		}
 
-		/* A worker may still write into the buffer a parked read gave the
-		 * IO, so the free goes with the stream, to the last unpin. */
-		if (stream->readbuf && !stream->pending_free) {
+		if (stream->readbuf) {
 			pefree(stream->readbuf, stream->is_persistent);
 			stream->readbuf = NULL;
 		}
@@ -562,9 +720,26 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 			stream->orig_path = NULL;
 		}
 
-		if (UNEXPECTED(stream->pending_free)) {
-			/* Async coroutines still hold this pointer; the last unpin
-			 * will efree the stream. */
+		if (UNEXPECTED(shell_res != NULL)) {
+			/* Callers that went through the handle may still look at
+			 * the struct, so it stays, closed, for as long as the handle does. */
+			stream->ops = &php_stream_dead_ops;
+			stream->ctx = NULL;
+			stream->wrapper = NULL;
+			stream->wrapperthis = NULL;
+			stream->error_list = NULL;
+			stream->readbuflen = 0;
+			stream->readpos = stream->writepos = 0;
+			stream->eof = 1;
+			stream->enclosing_stream = NULL;
+			stream->in_free = STREAM_IN_FREE_DEAD;
+
+			if (GC_DELREF(shell_res) == 0) {
+				shell_res->type = -1;
+				shell_res->ptr = NULL;
+				zend_list_free(shell_res);
+				pefree(stream, stream->is_persistent);
+			}
 		} else {
 			pefree(stream, stream->is_persistent);
 		}
@@ -576,7 +751,52 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 
 	return ret;
 }
-/* }}} */
+
+/* The last operation has left the wrapper of a stream closed meanwhile. */
+static int stream_free_finish(php_stream *stream)
+{
+	php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+	const int close_options = block->close_options;
+	const int preserve_handle = (close_options & PHP_STREAM_FREE_PRESERVE_HANDLE) ? 1 : 0;
+	php_stream_context *context = PHP_STREAM_CONTEXT(stream);
+
+	block->finalizing = true;
+
+	/* The holder may be unwinding with an exception of its own. */
+	zend_object *old_exception = EG(exception);
+	EG(exception) = NULL;
+
+	const int ret = stream_free_tail(stream, close_options, preserve_handle, preserve_handle ? 0 : 1, 0, context);
+
+	if (old_exception != NULL) {
+		if (EG(exception) != NULL) {
+			zend_exception_set_previous(EG(exception), old_exception);
+		} else {
+			EG(exception) = old_exception;
+		}
+	}
+
+	return ret;
+}
+
+static void stream_resource_tombstone_dtor(zend_resource *rsrc)
+{
+	php_stream *stream = (php_stream *) rsrc->ptr;
+
+	if (stream->in_free == STREAM_IN_FREE_DEAD) {
+		pefree(stream, stream->is_persistent);
+		return;
+	}
+
+	/* The deferred close has not run yet. Its own reference keeps the handle
+	 * alive until then, so only the shutdown of the resource list gets here,
+	 * and the coroutines that held the pins are gone with their frames. */
+	ZEND_ASSERT((EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN) || stream_pins(stream) == 0);
+
+	stream->res = NULL;
+	stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)->pins = 0;
+	stream_free_finish(stream);
+}
 
 /* {{{ generic stream operations */
 
@@ -670,6 +890,7 @@ static php_stream_buffer_block_t *stream_buffer_block_create(php_stream *stream)
 	php_stream_buffer_block_t *block = ecalloc(1, sizeof(php_stream_buffer_block_t));
 
 	block->live = 2;
+	block->stream = stream;
 
 	for (uint8_t rank = 0; rank < 2; rank++) {
 		php_stream_buffer_lock_t *side = &block->sides[rank];
@@ -701,8 +922,10 @@ static php_stream_buffer_block_t *stream_buffer_block_create(php_stream *stream)
 	return block;
 }
 
+static void stream_buffer_unlock_raw(php_stream_buffer_lock_t *lock);
+
 /* false: the side is NOT held, and the caller must fail its operation. */
-static bool stream_buffer_lock(php_stream *stream, stream_buffer_side side, php_stream_buffer_lock_t **held)
+static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, php_stream_buffer_lock_t **held)
 {
 	ZEND_ASSERT(side == STREAM_SIDE_WRITE || side == STREAM_SIDE_READ);
 
@@ -754,7 +977,7 @@ static bool stream_buffer_lock(php_stream *stream, stream_buffer_side side, php_
 
 		if (!resumed || UNEXPECTED(EG(exception) != NULL)) {
 			/* The lock may already be ours, and nobody else would release it. */
-			stream_buffer_unlock(lock);
+			stream_buffer_unlock_raw(lock);
 
 			return false;
 		}
@@ -772,7 +995,41 @@ static bool stream_buffer_lock(php_stream *stream, stream_buffer_side side, php_
 	return true;
 }
 
+/* A held side is a pin, so the stream and its abstract stay until
+ * the holder has left the wrapper. */
+static bool stream_buffer_lock(php_stream *stream, stream_buffer_side side, php_stream_buffer_lock_t **held)
+{
+	/* Closing, or a closed shell: there is nothing behind it to lock. */
+	if (UNEXPECTED(stream->pending_free)) {
+		*held = NULL;
+		return false;
+	}
+
+	if (!stream_buffer_lock_raw(stream, side, held)) {
+		return false;
+	}
+
+	if (*held != NULL) {
+		stream_pin(stream);
+	}
+
+	return true;
+}
+
 static void stream_buffer_unlock(php_stream_buffer_lock_t *lock)
+{
+	if (lock == NULL) {
+		return;
+	}
+
+	/* Pinned by this holder, so still there. */
+	php_stream *stream = stream_buffer_block_of(lock)->stream;
+
+	stream_buffer_unlock_raw(lock);
+	stream_unpin(stream);
+}
+
+static void stream_buffer_unlock_raw(php_stream_buffer_lock_t *lock)
 {
 	if (lock == NULL) {
 		return;
@@ -1296,10 +1553,8 @@ PHPAPI bool php_stream_puts(php_stream *stream, const char *buf)
 	return 0;
 }
 
-PHPAPI int php_stream_stat(php_stream *stream, php_stream_statbuf *ssb)
+static int stream_stat_unpinned(php_stream *stream, php_stream_statbuf *ssb)
 {
-	memset(ssb, 0, sizeof(*ssb));
-
 	/* if the stream was wrapped, allow the wrapper to stat it */
 	if (stream->wrapper && stream->wrapper->wops->stream_stat != NULL) {
 		return stream->wrapper->wops->stream_stat(stream->wrapper, stream, ssb);
@@ -1314,6 +1569,27 @@ PHPAPI int php_stream_stat(php_stream *stream, php_stream_statbuf *ssb)
 	}
 
 	return (stream->ops->stat)(stream, ssb);
+}
+
+PHPAPI int php_stream_stat(php_stream *stream, php_stream_statbuf *ssb)
+{
+	memset(ssb, 0, sizeof(*ssb));
+
+	if (UNEXPECTED(stream->pending_free)) {
+		return -1;
+	}
+
+	if (!stream_in_coroutine()) {
+		return stream_stat_unpinned(stream, ssb);
+	}
+
+	/* A user stream_stat() may suspend, and a close meanwhile must leave the
+	 * wrapper's data to it. */
+	stream_pin(stream);
+	const int ret = stream_stat_unpinned(stream, ssb);
+	stream_unpin(stream);
+
+	return ret;
 }
 
 PHPAPI const char *php_stream_locate_eol(php_stream *stream, zend_string *buf)
@@ -2133,8 +2409,33 @@ PHPAPI int php_stream_set_option(php_stream *stream, int option, int value, void
 {
 	int ret = PHP_STREAM_OPTION_RETURN_NOTIMPL;
 
+	/* Closing or closed. The wrapper's own close may still ask. */
+	if (UNEXPECTED(stream->pending_free)) {
+		if (stream->buffer_lock == NULL
+				|| !stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)->finalizing) {
+			return PHP_STREAM_OPTION_RETURN_ERR;
+		}
+	}
+
 	if (stream->ops->set_option) {
+		/* accept, recvfrom, sendto, the handshake and flock park in here. */
+		const bool pin = stream_in_coroutine();
+
+		if (pin) {
+			stream_pin(stream);
+		}
+
 		ret = stream->ops->set_option(stream, option, value, ptrparam);
+
+		if (pin) {
+			const bool closed = stream->pending_free;
+
+			stream_unpin(stream);
+
+			if (UNEXPECTED(closed)) {
+				return ret;
+			}
+		}
 	}
 
 	if (ret == PHP_STREAM_OPTION_RETURN_NOTIMPL) {
@@ -2576,6 +2877,8 @@ void php_init_stream_wrappers(int module_number)
 {
 	le_stream = zend_register_list_destructors_ex(stream_resource_regular_dtor, NULL, "stream", module_number);
 	le_pstream = zend_register_list_destructors_ex(NULL, stream_resource_persistent_dtor, "persistent stream", module_number);
+	/* No name, so userland sees it as any closed resource. */
+	le_stream_tombstone = zend_register_list_destructors_ex(stream_resource_tombstone_dtor, NULL, NULL, module_number);
 
 	/* Filters are cleaned up by the streams they're attached to */
 	le_stream_filter = zend_register_list_destructors_ex(NULL, NULL, "stream filter", module_number);

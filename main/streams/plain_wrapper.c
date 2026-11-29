@@ -147,7 +147,8 @@ typedef struct {
 	unsigned is_seekable:1;		/* don't try and seek, if not set */
 	unsigned is_blocked:1;		/* true (default) = blocking mode; false = non-blocking */
 	unsigned sync_io_fallback:1;	/* fd temporarily set to blocking for scheduler context */
-	unsigned _reserved:24;
+	unsigned shutdown_done:1;		/* Handles released, memory kept for parked operations */
+	unsigned _reserved:23;
 
 	/* Live references from coroutines parked inside read/write/flock.
 	 * _php_stream_free defers efree(stream/data) while non-zero; the last
@@ -211,24 +212,11 @@ static void php_stdiop_on_async_detach(zend_async_io_t *io, void *arg)
  * pefree here. */
 static zend_always_inline bool php_stdiop_unpin_after_suspend(php_stream *stream, php_stdio_stream_data *data)
 {
+	/* The stream layer pins the stream for the whole operation and
+	 * runs the close once the last one has left; nothing is freed here. */
 	bool was_closed = stream->pending_free;
 	ZEND_ASSERT(data->ref_count > 0);
-	if (--data->ref_count == 0 && was_closed) {
-		/* We are the last holder of a force-closed stream — finalize the
-		 * deferred dispose chain that php_stdiop_close skipped. */
-		if (data->async_io != NULL) {
-			data->async_io->event.dispose(&data->async_io->event);
-			data->async_io = NULL;
-		}
-		bool is_persistent = stream->is_persistent;
-		/* php_stream_free left the read buffer to the last holder. */
-		if (stream->readbuf != NULL) {
-			pefree(stream->readbuf, is_persistent);
-			stream->readbuf = NULL;
-		}
-		pefree(data, is_persistent);
-		pefree(stream, is_persistent);
-	}
+	--data->ref_count;
 	return was_closed;
 }
 
@@ -922,7 +910,10 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 	return ret;
 }
 
-static int php_stdiop_close(php_stream *stream, int close_handle)
+/* Releases the handles and wakes the parked operations. early: the
+ * memory, and the async IO a parked request names, stay for the operations
+ * still inside; php_stdiop_close() comes for them later. */
+static int php_stdiop_shutdown(php_stream *stream, int close_handle, bool early)
 {
 	int ret;
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -957,13 +948,13 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 		if (fd_handed_over) {
 			data->fd = -1;
 		}
-		if (data->ref_count == 0) {
+		if (!early) {
 			data->async_io->event.dispose(&data->async_io->event);
 			data->async_io = NULL;
 		}
 		/* else: leave async_io live for the parked coroutine — its
-		 * caller-side req->dispose() needs req->io still valid. The last
-		 * unpin will dispose it. */
+		 * caller-side req->dispose() needs req->io still valid.
+		 * php_stdiop_close() will dispose it. */
 		if (is_stream && !data->is_process_pipe) {
 			data->fd = -1;
 		}
@@ -1001,6 +992,7 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 			if (data->is_process_pipe) {
 				errno = 0;
 				ret = pclose(data->file);
+				data->file = NULL;
 
 #ifdef HAVE_SYS_WAIT_H
 				if (WIFEXITED(ret)) {
@@ -1033,14 +1025,28 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 		data->fd = -1;
 	}
 
-	if (UNEXPECTED(data->ref_count > 0)) {
-		/* Coroutines parked on this stream still hold pointers to data
-		 * (and to stream). Mark for deferred free; the last unpin in
-		 * php_stdiop_unpin_after_suspend will efree both. */
-		stream->pending_free = 1;
-	} else {
-		pefree(data, stream->is_persistent);
+	data->shutdown_done = 1;
+
+	return ret;
+}
+
+static int php_stdiop_close(php_stream *stream, int close_handle)
+{
+	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
+	int ret = 0;
+
+	assert(data != NULL);
+
+	if (!data->shutdown_done) {
+		ret = php_stdiop_shutdown(stream, close_handle, false);
+	} else if (data->async_io != NULL) {
+		/* The operations that named it have left. */
+		data->async_io->event.dispose(&data->async_io->event);
+		data->async_io = NULL;
 	}
+
+	ZEND_ASSERT(data->ref_count == 0);
+	pefree(data, stream->is_persistent);
 
 	return ret;
 }
@@ -1870,6 +1876,17 @@ static int php_stdiop_set_option(php_stream *stream, int option, int value, void
 				return PHP_STREAM_OPTION_RETURN_OK;
 			}
 			return PHP_STREAM_OPTION_RETURN_NOTIMPL;
+
+		case PHP_STREAM_OPTION_ASYNC_SHUTDOWN: {
+			/* Closed while operations of other coroutines are parked
+			 * in here. value: close_handle; ptrparam: int* for the result. */
+			const int ret = data->shutdown_done ? 0 : php_stdiop_shutdown(stream, value, true);
+
+			if (ptrparam != NULL) {
+				*(int *) ptrparam = ret;
+			}
+			return PHP_STREAM_OPTION_RETURN_OK;
+		}
 
 		default:
 			return PHP_STREAM_OPTION_RETURN_NOTIMPL;
