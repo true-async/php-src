@@ -178,7 +178,7 @@ static bool pdo_mysql_conn_lost(pdo_mysql_db_handle *H, unsigned int stmt_errno)
 	const unsigned int errors[] = { stmt_errno, mysql_errno(H->server) };
 
 	for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
-		if (errors[i] == CR_SERVER_GONE_ERROR || errors[i] == CR_SERVER_LOST) {
+		if (pdo_mysql_errno_ends_session(errors[i])) {
 			return true;
 		}
 	}
