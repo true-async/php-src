@@ -103,7 +103,6 @@ static php_stream_buffer_block_t *stream_buffer_block_of(const php_stream_buffer
 	return (php_stream_buffer_block_t *) ((char *) side - side->rank * sizeof(php_stream_buffer_lock_t));
 }
 
-#define STREAM_IN_FREE_DEFERRED 1
 #define STREAM_IN_FREE_DEAD 3
 
 static int le_stream_tombstone = -1;
@@ -951,7 +950,8 @@ static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, 
 	}
 
 	/* Keep the event alive independently of the stream, including for the
-	 * owner: ops->read/write may return after fclose() freed the stream. */
+	 * owner: the unpin in stream_buffer_unlock() may free a stream closed
+	 * meanwhile before the event is released. */
 	ZEND_ASYNC_EVENT_ADD_REF(&lock->base);
 	if (lock->owner == coroutine) {
 		lock->depth++;
@@ -1965,8 +1965,9 @@ static ssize_t php_stream_write_buffer(php_stream *stream, const char *buf, size
 		ssize_t justwrote = stream->ops->write(stream, buf, MIN(chunk_size, count));
 
 		if (UNEXPECTED(stream_buffer_lock_closed(lock))) {
-			/* Another coroutine closed the stream while this write was parked:
-			 * ops->write freed it, so neither eof nor position exist any more. */
+			/* Another coroutine closed the stream while this write was parked.
+			 * The pin keeps the closed stream until the unlock; nothing more
+			 * is written, and eof and position no longer mean anything. */
 			stream_buffer_unlock(read_lock);
 			return didwrite;
 		}
@@ -2046,7 +2047,7 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		memset(brig_outp, 0, sizeof(*brig_outp));
 	}
 
-	/* A close in the loop has freed the stream. */
+	/* A close in the loop has closed the stream; its flags no longer matter. */
 	if (!stream_buffer_lock_closed(lock)) {
 		stream->flags &= ~PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
 		stream->flags |= orig_no_remove;

@@ -150,11 +150,6 @@ typedef struct {
 	unsigned shutdown_done:1;		/* Handles released, memory kept for parked operations */
 	unsigned _reserved:23;
 
-	/* Live references from coroutines parked inside read/write/flock.
-	 * _php_stream_free defers efree(stream/data) while non-zero; the last
-	 * holder finalizes the free when it wakes up. */
-	unsigned int ref_count;
-
 	zend_async_io_t *async_io;
 	zend_async_poll_event_t *poll_event;
 
@@ -206,18 +201,12 @@ static void php_stdiop_on_async_detach(zend_async_io_t *io, void *arg)
 	data->async_io = NULL;
 }
 
-/* Drop one async pin acquired before SUSPEND. Returns true if the stream was
- * force-closed while we slept (caller must not touch stream/data again).
- * If we are the last holder of a force-closed stream, finalize the deferred
- * pefree here. */
-static zend_always_inline bool php_stdiop_unpin_after_suspend(php_stream *stream, php_stdio_stream_data *data)
+/* After a suspension: true if another coroutine closed the stream meanwhile.
+ * The handles are then released and the operation must fail; stream and data
+ * stay valid, since the stream layer pins them for the whole operation. */
+static zend_always_inline bool php_stdiop_closed_while_parked(const php_stream *stream)
 {
-	/* The stream layer pins the stream for the whole operation and
-	 * runs the close once the last one has left; nothing is freed here. */
-	bool was_closed = stream->pending_free;
-	ZEND_ASSERT(data->ref_count > 0);
-	--data->ref_count;
-	return was_closed;
+	return stream->pending_free;
 }
 
 static void php_stdiop_init_async_io(php_stdio_stream_data *self, const char *mode)
@@ -550,9 +539,6 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 
 		if (!req->completed) {
 			zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-			/* Pin stream/data; another coroutine may force-close the resource
-			 * while we are parked here, which would otherwise free them. */
-			data->ref_count++;
 			/* The async IO event is shared by every coroutine writing this
 			 * descriptor, so any write's completion notifies them all. Keep
 			 * suspending until THIS request is the one that finished —
@@ -571,8 +557,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 				/* Stream force-closed while parked. Suppress any close-induced
 				 * exception (same contract as the io_closed branch below),
 				 * dispose req (caller-owns-req contract — req->io stayed
-				 * valid because php_stdiop_close deferred event.dispose),
-				 * then release the pin which may finalize stream/data/io free. */
+				 * valid because php_stdiop_shutdown() kept async_io). */
 				if (EG(exception)) {
 					zend_clear_exception();
 				}
@@ -581,13 +566,11 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 					req->exception = NULL;
 				}
 				req->dispose(req);
-				php_stdiop_unpin_after_suspend(stream, data);
 				return -1;
 			}
-			php_stdiop_unpin_after_suspend(stream, data);
 		}
 
-		/* IO closed externally while parked — stream/data may be freed. */
+		/* IO closed externally while parked. */
 		if (UNEXPECTED(req->io_closed)) {
 			if (EG(exception)) {
 				zend_clear_exception();
@@ -708,9 +691,6 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 				? (zend_ulong)data->timeout.tv_sec * 1000 + (zend_ulong)data->timeout.tv_usec / 1000
 				: 0;
 
-			/* Pin stream/data; another coroutine may force-close the resource
-			 * while we are parked here, which would otherwise free them. */
-			data->ref_count++;
 
 			/* The async IO event is shared by every coroutine using this
 			 * descriptor, so an unrelated completion can wake us. Keep
@@ -737,7 +717,6 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 						if (!req->completed) {
 							data->timeout_event = true;
 							req->dispose(req);
-							php_stdiop_unpin_after_suspend(stream, data);
 							return -1;
 						}
 					}
@@ -750,7 +729,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 			if (UNEXPECTED(stream->pending_free)) {
 				/* Stream force-closed while parked. Same teardown as the
 				 * io_closed branch below: suppress close-induced exception,
-				 * dispose req (caller-owns contract), then unpin. */
+				 * dispose req (caller-owns contract). */
 				if (EG(exception)) {
 					zend_clear_exception();
 				}
@@ -759,13 +738,11 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 					req->exception = NULL;
 				}
 				req->dispose(req);
-				php_stdiop_unpin_after_suspend(stream, data);
 				return -1;
 			}
-			php_stdiop_unpin_after_suspend(stream, data);
 		}
 
-		/* IO closed externally while parked — stream/data may be freed. */
+		/* IO closed externally while parked. */
 		if (UNEXPECTED(req->io_closed)) {
 			if (EG(exception)) {
 				zend_clear_exception();
@@ -1045,7 +1022,6 @@ static int php_stdiop_close(php_stream *stream, int close_handle)
 		data->async_io = NULL;
 	}
 
-	ZEND_ASSERT(data->ref_count == 0);
 	pefree(data, stream->is_persistent);
 
 	return ret;
@@ -1096,9 +1072,7 @@ static int php_stdiop_sync(php_stream *stream, bool dataonly)
 		if (!req->completed) {
 			zend_coroutine_t *const coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 			/* The io event is shared, so another request's completion wakes
-			 * us; req->result of an unfinished fsync reads as success. Pin
-			 * stream/data: a close from another coroutine would free them. */
-			data->ref_count++;
+			 * us; req->result of an unfinished fsync reads as success. */
 			do {
 				ZEND_ASYNC_WAKER_NEW(coroutine);
 				zend_async_resume_when(coroutine, &data->async_io->event, false,
@@ -1112,10 +1086,8 @@ static int php_stdiop_sync(php_stream *stream, bool dataonly)
 					zend_clear_exception();
 				}
 				req->dispose(req);
-				php_stdiop_unpin_after_suspend(stream, data);
 				return -1;
 			}
-			php_stdiop_unpin_after_suspend(stream, data);
 
 			if (UNEXPECTED(!req->completed)) {
 				req->dispose(req);
@@ -1341,9 +1313,6 @@ static int php_stdiop_flock_async(php_stream *stream, php_stdio_stream_data *dat
 	int result = -1;
 	int failed_errno = 0;
 
-	/* Pin stream and data: another coroutine may force-close the resource while we sleep. */
-	data->ref_count++;
-
 	while (true) {
 		if (flock(fd, operation | LOCK_NB) == 0) {
 			data->lock_flag = operation;
@@ -1392,7 +1361,7 @@ static int php_stdiop_flock_async(php_stream *stream, php_stdio_stream_data *dat
 			: MIN(delay_ms * 2, PHP_STDIOP_FLOCK_RETRY_MAX_MS);
 	}
 
-	if (UNEXPECTED(php_stdiop_unpin_after_suspend(stream, data))) {
+	if (UNEXPECTED(php_stdiop_closed_while_parked(stream))) {
 		return -1;
 	}
 

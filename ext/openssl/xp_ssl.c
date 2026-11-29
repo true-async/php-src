@@ -3061,10 +3061,14 @@ static int php_openssl_do_handshake(php_stream *stream, php_openssl_netstream_da
 }
 
 /* Waits on the stream's own events, so that a cancellation or a
- * close from another coroutine ends the wait. < 0: the wait itself failed and
- * the caller must give up - retrying would find the same failure at once. */
-static int php_openssl_wait(php_openssl_netstream_data_t *sslsock, bool for_write, struct timeval *timeout)
+ * close from another coroutine ends the wait. poll_events: what the wait outside
+ * a coroutine polls for; POLLOUT in it makes it a wait for writability.
+ * < 0: the wait itself failed and the caller must give up - retrying would find
+ * the same failure at once. */
+static int php_openssl_wait(php_openssl_netstream_data_t *sslsock, short poll_events, struct timeval *timeout)
 {
+	const bool for_write = (poll_events & POLLOUT) != 0;
+
 	if (ZEND_ASYNC_IS_ACTIVE && !sslsock->s.is_sync && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT
 			&& ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
 		if (network_async_await_stream_socket(&sslsock->s, for_write ? POLLOUT : PHP_POLLREADABLE, timeout) < 0
@@ -3077,7 +3081,7 @@ static int php_openssl_wait(php_openssl_netstream_data_t *sslsock, bool for_writ
 		return 0;
 	}
 
-	php_pollfd_for(sslsock->s.socket, for_write ? (POLLOUT|POLLPRI) : (POLLIN|POLLPRI), timeout);
+	php_pollfd_for(sslsock->s.socket, poll_events, timeout);
 
 	return 0;
 }
@@ -3177,7 +3181,9 @@ static int php_openssl_enable_crypto(php_stream *stream,
 					if (has_timeout) {
 						left_time = php_openssl_subtract_timeval(*timeout, elapsed_time);
 					}
-					if (php_openssl_wait(sslsock, err != SSL_ERROR_WANT_READ, has_timeout ? &left_time : NULL) < 0) {
+					const short poll_events = err == SSL_ERROR_WANT_READ ? (POLLIN|POLLPRI) : POLLOUT;
+
+					if (php_openssl_wait(sslsock, poll_events, has_timeout ? &left_time : NULL) < 0) {
 						/* Cancelled, or the stream was closed under the handshake. */
 						retry = 0;
 					}
@@ -3361,8 +3367,9 @@ static ssize_t php_openssl_sockop_io(int read, php_stream *stream, char *buf, si
 				 */
 				if (retry) {
 					const bool for_write = read ? (err == SSL_ERROR_WANT_WRITE) : (err != SSL_ERROR_WANT_READ);
+					const short poll_events = for_write ? (POLLOUT|POLLPRI) : (POLLIN|POLLPRI);
 
-					if (php_openssl_wait(sslsock, for_write, has_timeout ? &left_time : NULL) < 0) {
+					if (php_openssl_wait(sslsock, poll_events, has_timeout ? &left_time : NULL) < 0) {
 						/* Cancelled, or the stream was closed under this operation. */
 						break;
 					}
@@ -3379,8 +3386,9 @@ static ssize_t php_openssl_sockop_io(int read, php_stream *stream, char *buf, si
 				/* Otherwise, we need to wait again (up to time_left or we get an error) */
 				if (began_blocked) {
 					const bool for_write = read ? (err == SSL_ERROR_WANT_WRITE) : (err != SSL_ERROR_WANT_READ);
+					const short poll_events = for_write ? (POLLOUT|POLLPRI) : (POLLIN|POLLPRI);
 
-					if (php_openssl_wait(sslsock, for_write, has_timeout ? &left_time : NULL) < 0) {
+					if (php_openssl_wait(sslsock, poll_events, has_timeout ? &left_time : NULL) < 0) {
 						/* Cancelled, or the stream was closed under this operation. */
 						break;
 					}
@@ -3464,6 +3472,11 @@ static int php_openssl_sockop_close(php_stream *stream, int close_handle) /* {{{
 	int n;
 #endif
 	unsigned i;
+
+	/* As in php_sockop_close(): the deferred close runs after the parked
+	 * operations have left, and the closing mark would cut the Windows linger
+	 * wait below short. The wake further down sets it again. */
+	sslsock->s.is_closing = 0;
 
 	if (close_handle) {
 		if (sslsock->ssl_active) {

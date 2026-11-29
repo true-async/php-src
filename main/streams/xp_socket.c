@@ -276,8 +276,8 @@ static int php_sockop_close(php_stream *stream, int close_handle)
 	}
 
 	/* A close deferred behind parked operations runs after the last of them
-	 * has left; the closing mark would make the linger wait below return at
-	 * once. The wake further down sets it again for a waiting select. */
+	 * has left; the closing mark would make the Windows linger wait below
+	 * return at once. The wake further down sets it again for a waiting select. */
 	sock->is_closing = 0;
 
 	if (close_handle) {

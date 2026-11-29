@@ -338,12 +338,7 @@ ZEND_API int network_async_await_stream_socket(php_netstream_data_t *netdata, as
 	return result;
 }
 
-/**
- * Called when a stream is closed while operations of other
- * coroutines are parked on its socket. No wait may start on it any more, and
- * the ones in progress return -1 with EBADF. The descriptor stays open: it is
- * closed by the stream's close, after those operations have left.
- */
+/* Contract in network_async.h. */
 ZEND_API void network_async_wake_stream_socket(php_netstream_data_t *netdata)
 {
 	netdata->is_closing = 1;
