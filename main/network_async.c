@@ -1393,6 +1393,43 @@ ok:
 	return ret;
 }
 
+/**
+ * Closes the socket of a connect attempt that failed, with the events built on it, so that netdata can take
+ * the socket of the next address. The event loop closes a descriptor it polls once the event is gone, as
+ * php_sockop_close() hands it over.
+ */
+ZEND_API void network_async_close_connect_socket(php_netstream_data_t *netdata)
+{
+	if (netdata->socket == SOCK_ERR) {
+		return;
+	}
+
+	if (netdata->poll_event) {
+		netdata->poll_event->socket = netdata->socket;
+		ZEND_ASYNC_EVENT_SET_CLOSE_FD(&netdata->poll_event->base);
+	} else {
+		closesocket(netdata->socket);
+	}
+
+	netdata->socket = SOCK_ERR;
+
+	/* Proxies first: they hold references to poll_event. */
+	if (netdata->read_event) {
+		netdata->read_event->base.dispose(&netdata->read_event->base);
+		netdata->read_event = NULL;
+	}
+
+	if (netdata->write_event) {
+		netdata->write_event->base.dispose(&netdata->write_event->base);
+		netdata->write_event = NULL;
+	}
+
+	if (netdata->poll_event) {
+		netdata->poll_event->base.dispose(&netdata->poll_event->base);
+		netdata->poll_event = NULL;
+	}
+}
+
 ///////////////////////////////////////////////////////////////
 /// DNS API Implementation
 ///////////////////////////////////////////////////////////////
