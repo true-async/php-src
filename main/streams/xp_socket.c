@@ -248,7 +248,6 @@ static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
 }
 
 
-#ifdef PHP_WIN32
 /* Whether the socket is in the listening state. Returns false when the state
  * cannot be read, which keeps the caller on its existing path. */
 static bool php_sockop_is_listening(php_socket_t socket)
@@ -262,7 +261,6 @@ static bool php_sockop_is_listening(php_socket_t socket)
 
 	return accepting != 0;
 }
-#endif
 
 static int php_sockop_close(php_stream *stream, int close_handle)
 {
@@ -625,10 +623,14 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 			 * php_sockop_close() once they have left. */
 			network_async_wake_stream_socket(sock);
 
-			/* A synchronous (persistent) socket waits in a plain poll on the
-			 * descriptor, which no proxy reaches: shutting the connection down
-			 * ends that poll. Not for a handle the caller keeps. */
-			if (sock->is_sync && value && sock->socket != SOCK_ERR) {
+			/* Not for a handle the caller keeps. A synchronous (persistent)
+			 * socket waits in a plain poll on the descriptor, which no proxy
+			 * reaches: shutting it down ends that poll. A listening socket
+			 * stays bound until the descriptor is closed, after the acceptors
+			 * have left; shut down, it leaves the listening state at once, and
+			 * the address can be bound again with SO_REUSEADDR. */
+			if (value && sock->socket != SOCK_ERR
+					&& (sock->is_sync || php_sockop_is_listening(sock->socket))) {
 				shutdown(sock->socket, SHUT_RDWR);
 			}
 
