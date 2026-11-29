@@ -66,6 +66,16 @@ static inline void PDO_DBG_ENTER(char *func_name) {}
 
 #include "ext/pdo/pdo_pool.h"
 
+/* ER_CLIENT_INTERACTION_TIMEOUT: MySQL 8.0.24+ ends an idle session with it instead of a silent close. */
+#define PDO_MYSQL_ER_CLIENT_INTERACTION_TIMEOUT 4031
+
+/* Whether the error means the server ended this link's session, so the link must not be reused. */
+static inline bool pdo_mysql_errno_ends_session(unsigned int error)
+{
+	return error == CR_SERVER_GONE_ERROR || error == CR_SERVER_LOST
+		|| error == PDO_MYSQL_ER_CLIENT_INTERACTION_TIMEOUT;
+}
+
 ZEND_BEGIN_MODULE_GLOBALS(pdo_mysql)
 #ifndef PHP_WIN32
 	char          *default_socket;
