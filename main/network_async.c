@@ -1395,23 +1395,14 @@ ok:
 
 /**
  * Closes the socket of a connect attempt that failed, with the events built on it, so that netdata can take
- * the socket of the next address. The event loop closes a descriptor it polls once the event is gone, as
- * php_sockop_close() hands it over.
+ * the socket of the next address. The descriptor is closed at once, not handed to the event loop as
+ * php_sockop_close() does: a local port bound for this attempt has to be free for the next one's bind().
  */
 ZEND_API void network_async_close_connect_socket(php_netstream_data_t *netdata)
 {
 	if (netdata->socket == SOCK_ERR) {
 		return;
 	}
-
-	if (netdata->poll_event) {
-		netdata->poll_event->socket = netdata->socket;
-		ZEND_ASYNC_EVENT_SET_CLOSE_FD(&netdata->poll_event->base);
-	} else {
-		closesocket(netdata->socket);
-	}
-
-	netdata->socket = SOCK_ERR;
 
 	/* Proxies first: they hold references to poll_event. */
 	if (netdata->read_event) {
@@ -1424,10 +1415,23 @@ ZEND_API void network_async_close_connect_socket(php_netstream_data_t *netdata)
 		netdata->write_event = NULL;
 	}
 
+	/* libuv allows closing a descriptor right after uv_poll_stop(), even if a reference held elsewhere
+	 * keeps the handle itself alive. */
 	if (netdata->poll_event) {
-		netdata->poll_event->base.dispose(&netdata->poll_event->base);
+		zend_async_event_t *const poll_event = &netdata->poll_event->base;
+
+		/* A single stop() only drops one loop reference; the handle must leave the loop now. */
+		if (poll_event->loop_ref_count > 1) {
+			poll_event->loop_ref_count = 1;
+		}
+
+		poll_event->stop(poll_event);
+		poll_event->dispose(poll_event);
 		netdata->poll_event = NULL;
 	}
+
+	closesocket(netdata->socket);
+	netdata->socket = SOCK_ERR;
 }
 
 ///////////////////////////////////////////////////////////////
