@@ -3070,10 +3070,13 @@ static int php_openssl_wait(php_openssl_netstream_data_t *sslsock, short poll_ev
 {
 	const bool for_write = (poll_events & POLLOUT) != 0;
 
-	if (ZEND_ASYNC_IS_ACTIVE && !sslsock->s.is_sync && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT
-			&& ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
-		if (network_async_await_stream_socket(&sslsock->s, for_write ? POLLOUT : PHP_POLLREADABLE, timeout) < 0
-				&& (errno == ECANCELED || sslsock->s.is_closing)) {
+	if (ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT && ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
+		const async_poll_event events = for_write ? POLLOUT : PHP_POLLREADABLE;
+		const int waited = sslsock->s.is_sync
+			? network_async_await_sync_socket(&sslsock->s, events, timeout)
+			: network_async_await_stream_socket(&sslsock->s, events, timeout);
+
+		if (waited < 0 && (errno == ECANCELED || sslsock->s.is_closing)) {
 			return -1;
 		}
 

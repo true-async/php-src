@@ -98,8 +98,10 @@ retry:
 
 				sock->timeout_event = false;
 
-				if (ZEND_ASYNC_IS_ACTIVE && !sock->is_sync) {
-					retval = network_async_await_stream_socket(sock, POLLOUT, ptimeout);
+				if (ZEND_ASYNC_IS_ACTIVE) {
+					retval = sock->is_sync
+						? network_async_await_sync_socket(sock, POLLOUT, ptimeout)
+						: network_async_await_stream_socket(sock, POLLOUT, ptimeout);
 
 					if (retval == 0) {
 						sock->timeout_event = true;
@@ -169,8 +171,10 @@ static void php_sock_stream_wait_for_data(php_stream *stream, php_netstream_data
 		ptimeout = &sock->timeout;
 	}
 
-	if (ZEND_ASYNC_IS_ACTIVE && !sock->is_sync) {
-		retval = network_async_await_stream_socket(sock, PHP_POLLREADABLE, ptimeout);
+	if (ZEND_ASYNC_IS_ACTIVE) {
+		retval = sock->is_sync
+			? network_async_await_sync_socket(sock, PHP_POLLREADABLE, ptimeout)
+			: network_async_await_stream_socket(sock, PHP_POLLREADABLE, ptimeout);
 
 		if (retval == 0) {
 			sock->timeout_event = true;
@@ -625,8 +629,9 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 			network_async_wake_stream_socket(sock);
 
 			/* Not for a handle the caller keeps. A synchronous (persistent)
-			 * socket waits in a plain poll on the descriptor, which no proxy
-			 * reaches: shutting it down ends that poll. A listening socket
+			 * socket still has plain polls on the descriptor besides its
+			 * read and write waits (the liveness check), which no proxy
+			 * reaches: shutting it down ends them on POSIX. A listening socket
 			 * stays bound until the descriptor is closed, after the acceptors
 			 * have left; shut down, it leaves the listening state at once, and
 			 * the address can be bound again with SO_REUSEADDR. */
@@ -645,21 +650,7 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 				return PHP_STREAM_OPTION_RETURN_NOTIMPL;
 			}
 
-			if (sock->read_event) {
-				sock->read_event->base.dispose(&sock->read_event->base);
-				sock->read_event = NULL;
-			}
-
-			if (sock->write_event) {
-				sock->write_event->base.dispose(&sock->write_event->base);
-				sock->write_event = NULL;
-			}
-
-			if (sock->poll_event) {
-				sock->poll_event->base.dispose(&sock->poll_event->base);
-				sock->poll_event = NULL;
-			}
-
+			network_async_release_socket_events(sock);
 			sock->is_sync = 1;
 			return PHP_STREAM_OPTION_RETURN_OK;
 
