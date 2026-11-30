@@ -356,6 +356,62 @@ ZEND_API void network_async_wake_stream_socket(php_netstream_data_t *netdata)
 		}
 	}
 }
+
+/* Contract in network_async.h. */
+ZEND_API void network_async_release_socket_events(php_netstream_data_t *netdata)
+{
+	if (netdata->read_event != NULL) {
+		netdata->read_event->base.dispose(&netdata->read_event->base);
+		netdata->read_event = NULL;
+	}
+
+	if (netdata->write_event != NULL) {
+		netdata->write_event->base.dispose(&netdata->write_event->base);
+		netdata->write_event = NULL;
+	}
+
+	if (netdata->poll_event != NULL) {
+		netdata->poll_event->base.dispose(&netdata->poll_event->base);
+		netdata->poll_event = NULL;
+	}
+}
+
+/* Whether no wait but the caller's own, already finished, still uses the
+ * socket's events. */
+static bool socket_events_idle(const php_netstream_data_t *netdata)
+{
+	if (netdata->poll_event == NULL) {
+		return true;
+	}
+
+	if ((netdata->read_event != NULL && netdata->read_event->base.callbacks.length > 0)
+			|| (netdata->write_event != NULL && netdata->write_event->base.callbacks.length > 0)) {
+		return false;
+	}
+
+	/* An uncached proxy (stream_select() with an unusual mask) holds the base too. */
+	const uint32_t own_refs = 1 + (netdata->read_event != NULL) + (netdata->write_event != NULL);
+
+	return ZEND_ASYNC_EVENT_REFCOUNT(&netdata->poll_event->base) == own_refs;
+}
+
+/* Contract in network_async.h. */
+ZEND_API int network_async_await_sync_socket(php_netstream_data_t *netdata, async_poll_event events, struct timeval *timeout)
+{
+	const int result = network_async_await_stream_socket(netdata, events, timeout);
+
+	/* All events stay while another wait is parked: the close reaches it only
+	 * through the proxy, and libuv allows one poll handle per descriptor. */
+	if (socket_events_idle(netdata)) {
+		const int saved_errno = errno;
+
+		network_async_release_socket_events(netdata);
+		errno = saved_errno;
+	}
+
+	return result;
+}
+
 ///////////////////////////////////////////////////////////////
 /// Poll2 Emulation for Async Context
 ///////////////////////////////////////////////////////////////
