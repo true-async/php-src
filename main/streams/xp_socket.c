@@ -519,6 +519,7 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 			oldmode = sock->is_blocked;
 			if (SUCCESS == php_set_sock_blocking(sock->socket, value)) {
 				sock->is_blocked = value;
+				sock->nonblocking_applied = !value;
 				return oldmode;
 			}
 			return PHP_STREAM_OPTION_RETURN_ERR;

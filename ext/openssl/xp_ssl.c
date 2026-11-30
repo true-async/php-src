@@ -2977,6 +2977,7 @@ static zend_result php_openssl_set_blocking(php_openssl_netstream_data_t *sslsoc
 	zend_result result = php_set_sock_blocking(sslsock->s.socket, block);
 	if (EXPECTED(SUCCESS == result)) {
 		sslsock->s.is_blocked = block;
+		sslsock->s.nonblocking_applied = !block;
 	}
 	return result;
 }

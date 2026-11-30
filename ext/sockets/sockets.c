@@ -439,7 +439,9 @@ static int php_read(php_socket *sock, void *buf, size_t maxlen, int flags)
 
 static bool ensure_socket_nonblocking(php_socket * socket)
 {
-	if (socket->non_blocking) {
+	/* A socket imported from a stream shares the descriptor with it, and
+	 * stream_set_blocking() changes the mode without touching this cache. */
+	if (socket->non_blocking && Z_ISUNDEF(socket->zstream)) {
 		return true;
 	}
 
@@ -1123,6 +1125,7 @@ PHP_FUNCTION(socket_set_nonblock)
 			if (php_stream_set_option(stream, PHP_STREAM_OPTION_BLOCKING, 0,
 					NULL) != -1) {
 				php_sock->blocking = 0;
+				php_sock->non_blocking = true;
 				RETURN_TRUE;
 			}
 		}
@@ -1130,6 +1133,7 @@ PHP_FUNCTION(socket_set_nonblock)
 
 	if (php_set_sock_blocking(php_sock->bsd_socket, 0) == SUCCESS) {
 		php_sock->blocking = 0;
+		php_sock->non_blocking = true;
 		RETURN_TRUE;
 	} else {
 		PHP_SOCKET_ERROR(php_sock, "unable to set nonblocking mode", errno);
@@ -1161,6 +1165,7 @@ PHP_FUNCTION(socket_set_block)
 			if (php_stream_set_option(stream, PHP_STREAM_OPTION_BLOCKING, 1,
 					NULL) != -1) {
 				php_sock->blocking = 1;
+				php_sock->non_blocking = false;
 				RETURN_TRUE;
 			}
 		}
@@ -1168,6 +1173,7 @@ PHP_FUNCTION(socket_set_block)
 
 	if (php_set_sock_blocking(php_sock->bsd_socket, 1) == SUCCESS) {
 		php_sock->blocking = 1;
+		php_sock->non_blocking = false;
 		RETURN_TRUE;
 	} else {
 		PHP_SOCKET_ERROR(php_sock, "unable to set blocking mode", errno);
