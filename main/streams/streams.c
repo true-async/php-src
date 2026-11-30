@@ -266,6 +266,18 @@ PHPAPI void php_stream_detach_async_io(void)
 			}
 		}
 	} ZEND_HASH_FOREACH_END();
+
+	/* A persistent stream that a bailout left with a parked operation keeps
+	 * the events of that wait, and mysqlnd takes its streams out of
+	 * regular_list. Any operation that may park creates the stream's buffer
+	 * lock, which registers a persistent stream here. */
+	if (FG(persistent_buffer_locks) != NULL) {
+		php_stream *stream;
+
+		ZEND_HASH_FOREACH_PTR(FG(persistent_buffer_locks), stream) {
+			php_stream_set_option(stream, PHP_STREAM_OPTION_DETACH_ASYNC_IO, 0, NULL);
+		} ZEND_HASH_FOREACH_END();
+	}
 }
 
 PHPAPI php_stream *php_stream_encloses(php_stream *enclosing, php_stream *enclosed)

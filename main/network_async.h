@@ -31,6 +31,17 @@ ZEND_API zend_async_poll_proxy_t* php_netstream_get_async_event(php_netstream_da
  * close releases it once the parked operations have left. */
 ZEND_API void network_async_wake_stream_socket(php_netstream_data_t *netdata);
 
+/* network_async_await_stream_socket() for a socket that must not keep reactor
+ * handles between waits: a persistent one, which outlives the request and its
+ * reactor. The wait uses the socket's own events, so the close wakes it; the
+ * last wait to leave the socket releases them. Returns and sets errno as
+ * network_async_await_stream_socket() does. */
+ZEND_API int network_async_await_sync_socket(php_netstream_data_t *netdata, async_poll_event events, struct timeval *timeout);
+
+/* Disposes the socket's poll event and its cached proxies and clears the
+ * pointers. The caller makes sure no wait is parked on them. */
+ZEND_API void network_async_release_socket_events(php_netstream_data_t *netdata);
+
 ZEND_API int php_socket_check_liveness(php_socket_t socket, bool is_blocked, bool nonblocking_applied);
 ZEND_API int php_poll2_async(php_pollfd *ufds, unsigned int nfds, int timeout);
 ZEND_API int php_select_async(php_socket_t max_fd, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv);
