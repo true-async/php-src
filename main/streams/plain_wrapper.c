@@ -506,9 +506,11 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	 * Current workaround: dup the fd so libuv owns the copy and the original stays
 	 * in FILE* for pclose() to do fclose() + waitpid(). The copy is close-on-exec:
 	 * libc closes the fds of earlier popen() streams in a new child, but not this
-	 * copy, and a later child holding it would keep this pipe open past pclose(). */
+	 * copy, and a later child holding it would keep this pipe open past pclose().
+	 * It is placed above the standard descriptors: with STDIN closed it would take
+	 * descriptor 0, which the stream code treats as one it must never close. */
 #ifdef F_DUPFD_CLOEXEC
-	int dup_fd = fcntl(self->fd, F_DUPFD_CLOEXEC, 0);
+	int dup_fd = fcntl(self->fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
 #else
 	int dup_fd = dup(self->fd);
 #endif
