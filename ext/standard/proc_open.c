@@ -1702,7 +1702,11 @@ static pid_t async_waitpid(pid_t pid, int *status, int options)
 	 * and proc_close() keeps its -signal result. */
 	*status = process_status >= 0 ? (int) ((process_status & 0xff) << 8) : (int) process_status;
 
+	/* A cancelled wait is final. errno may still be EINTR from a reactor wait that a SIGCHLD
+	 * interrupted, and proc_open_rsrc_dtor() retries on EINTR: it would wait again, and detach the
+	 * child again, until the child exits. */
 	if (EG(exception) != NULL) {
+		errno = ECANCELED;
 		return -1;
 	}
 
