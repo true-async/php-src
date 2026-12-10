@@ -504,8 +504,14 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	 * proper async waitpid() without the dup() workaround below.
 	 *
 	 * Current workaround: dup the fd so libuv owns the copy and the original stays
-	 * in FILE* for pclose() to do fclose() + waitpid(). */
+	 * in FILE* for pclose() to do fclose() + waitpid(). The copy is close-on-exec:
+	 * libc closes the fds of earlier popen() streams in a new child, but not this
+	 * copy, and a later child holding it would keep this pipe open past pclose(). */
+#ifdef F_DUPFD_CLOEXEC
+	int dup_fd = fcntl(self->fd, F_DUPFD_CLOEXEC, 0);
+#else
 	int dup_fd = dup(self->fd);
+#endif
 	if (dup_fd >= 0) {
 		self->fd = dup_fd;
 		php_stdiop_init_async_io(self, mode);
