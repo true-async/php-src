@@ -1143,6 +1143,21 @@ static zend_result set_proc_descriptor_from_resource(zval *resource, descriptors
 }
 
 #ifndef PHP_WIN32
+/* The child's stdin, stdout and stderr must be blocking: O_NONBLOCK belongs to
+ * the open file the child shares with PHP, and the reactor sets it on PHP's
+ * stdio. Covers the descriptors that become the child's 0-2 and PHP's own 0-2,
+ * which the child inherits where the spec leaves them out. */
+static void prepare_child_stdio(const descriptorspec_item *descriptors, int ndesc)
+{
+	php_stream_prepare_stdio_for_child();
+
+	for (int i = 0; i < ndesc; i++) {
+		if (descriptors[i].index >= 0 && descriptors[i].index <= STDERR_FILENO) {
+			php_stream_prepare_fd_for_child(descriptors[i].childend);
+		}
+	}
+}
+
 #if defined(USE_POSIX_SPAWN)
 static zend_result close_parentends_of_pipes(posix_spawn_file_actions_t * actions, const descriptorspec_item *descriptors, int ndesc)
 {
@@ -1417,6 +1432,7 @@ PHP_FUNCTION(proc_open)
 #elif defined(USE_POSIX_SPAWN)
 	posix_spawn_file_actions_t factions;
 	int r;
+	prepare_child_stdio(descriptors, ndesc);
 	posix_spawn_file_actions_init(&factions);
 
 	if (close_parentends_of_pipes(&factions, descriptors, ndesc) == FAILURE) {
@@ -1445,6 +1461,7 @@ PHP_FUNCTION(proc_open)
 	}
 #elif defined(HAVE_FORK)
 	/* the Unix way */
+	prepare_child_stdio(descriptors, ndesc);
 	child = fork();
 
 	if (child == 0) {
