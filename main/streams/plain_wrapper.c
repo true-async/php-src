@@ -1794,39 +1794,23 @@ static int php_stdiop_set_option(php_stream *stream, int option, int value, void
 
 			if (data->async_io != NULL) {
 #ifndef PHP_WIN32
-				/* uv_pipe_open()/uv_tty_init() were handed this descriptor and
-				 * close it with the handle, while the stream goes on writing
-				 * after the detach. Descriptors 0-2 stay as they are: the
-				 * reactor dups those itself and spares the original under
-				 * PRESERVE_FD. */
+				/* The reactor's handle works on a copy of its own and, under
+				 * PRESERVE_FD below, closes only that copy: the stream keeps
+				 * its descriptor and goes on writing after the detach. */
 				if (data->file != NULL) {
-					/* The stream writes through the FILE*. What is left here is
-					 * the reactor's for a stream type, and after a cast to
-					 * STDIO a second descriptor of this file that nothing else
-					 * closes. */
-					if (data->fd > STDERR_FILENO && data->fd != fileno(data->file)
-							&& !ZEND_ASYNC_IO_IS_STREAM(data->async_io->type)) {
+					/* The stream writes through the FILE*. The descriptor
+					 * beside it (a popen() copy, or the original after a cast
+					 * to STDIO gave the FILE* a dup) is closed here. */
+					if (data->fd > STDERR_FILENO && data->fd != fileno(data->file)) {
 						close(data->fd);
 					}
 					data->fd = -1;
 				} else if (data->fd > STDERR_FILENO
-						&& ZEND_ASYNC_IO_IS_STREAM(data->async_io->type)) {
-					/* A stream type continues on a copy of its own; a file keeps
-					 * the descriptor it has, which the reactor never closes. */
-#ifdef F_DUPFD_CLOEXEC
-					const int detached_fd = fcntl(data->fd, F_DUPFD_CLOEXEC, 0);
-#else
-					const int detached_fd = dup(data->fd);
-#endif
-					/* -1 leaves nothing to close twice: the reactor takes the
-					 * descriptor the stream no longer names. */
-					data->fd = detached_fd;
-
-					if (detached_fd >= 0 && data->is_blocked) {
-						/* The reactor made the descriptor non-blocking, and
-						 * nothing switches it back once the IO is gone. */
-						php_fd_set_block(detached_fd);
-					}
+						&& ZEND_ASYNC_IO_IS_STREAM(data->async_io->type)
+						&& data->is_blocked) {
+					/* The reactor made the open file non-blocking through its
+					 * copy, and nothing switches it back once the IO is gone. */
+					php_fd_set_block(data->fd);
 				}
 #endif
 				data->async_io->on_detach = NULL;
