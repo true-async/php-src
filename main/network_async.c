@@ -257,6 +257,13 @@ ZEND_API int network_async_await_stream_socket(php_netstream_data_t *netdata, as
 		return -1;
 	}
 
+	/* A coroutine that is bailing out or has finished cannot suspend: exit() destroys the values
+	 * its finally handlers captured, and a socket closed among them waits here (the Windows close
+	 * linger). Suspending it corrupts the coroutine; a synchronous poll() waits instead. */
+	if (UNEXPECTED(ZEND_COROUTINE_IS_BAILOUT(coroutine) || ZEND_COROUTINE_IS_FINISHED(coroutine))) {
+		return php_pollfd_for(netdata->socket, events, timeout);
+	}
+
 	/* The stream is being closed; nothing may park on it any more. */
 	if (UNEXPECTED(netdata->is_closing)) {
 		errno = EBADF;
