@@ -770,6 +770,8 @@ PHP_FUNCTION(pcntl_exec)
 		} ZEND_HASH_FOREACH_END();
 		*(pair) = NULL;
 
+		/* The new program keeps PHP's stdio: it must not inherit O_NONBLOCK. */
+		php_stream_prepare_stdio_for_child();
 		if (execve(path, argv, envp) == -1) {
 			PCNTL_G(last_error) = errno;
 			php_error_docref(NULL, E_WARNING, "Error has occurred: (errno %d) %s", errno, strerror(errno));
@@ -780,7 +782,7 @@ cleanup_env_vars:
 		for (pair = envp; *pair != NULL; pair++) efree(*pair);
 		efree(envp);
 	} else {
-
+		php_stream_prepare_stdio_for_child();
 		if (execv(path, argv) == -1) {
 			PCNTL_G(last_error) = errno;
 			php_error_docref(NULL, E_WARNING, "Error has occurred: (errno %d) %s", errno, strerror(errno));

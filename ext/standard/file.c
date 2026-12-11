@@ -840,6 +840,7 @@ PHP_FUNCTION(popen)
 		RETURN_THROWS();
 	}
 
+	php_stream_prepare_stdio_for_child();
 	fp = VCWD_POPEN(command, posix_mode);
 	if (!fp) {
 		php_error_docref(NULL, E_WARNING, "%s", strerror(errno));

@@ -146,6 +146,7 @@ PHPAPI int php_exec(int type, const char *cmd, zval *array, zval *return_value)
 		php_clear_stat_cache(0, NULL, 0);
 		return pclose_return;
 	} else {
+		php_stream_prepare_stdio_for_child();
 		fp = VCWD_POPEN(cmd, "r");
 	}
 #endif
@@ -556,6 +557,7 @@ PHP_FUNCTION(shell_exec)
 #ifdef PHP_WIN32
 	if ((in=VCWD_POPEN(command, "rt"))==NULL) {
 #else
+	php_stream_prepare_stdio_for_child();
 	if ((in=VCWD_POPEN(command, "r"))==NULL) {
 #endif
 		php_error_docref(NULL, E_WARNING, "Unable to execute '%s'", command);

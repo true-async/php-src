@@ -33,6 +33,16 @@ PHPAPI php_stream *_php_stream_fopen_from_fd(int fd, const char *mode, const cha
 PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STREAMS_DC);
 #define php_stream_fopen_from_pipe(file, mode)	_php_stream_fopen_from_pipe((file), (mode) STREAMS_CC)
 
+/* Makes a descriptor a child process will hold as its stdin, stdout or stderr
+ * blocking. O_NONBLOCK belongs to the open file, which parent and child share:
+ * the reactor sets it on PHP's stdio, and a child that inherited it would fail
+ * its reads and writes with EAGAIN. Call before spawning, on every descriptor
+ * that becomes the child's 0-2. Does nothing on Windows. */
+PHPAPI void php_stream_prepare_fd_for_child(int fd);
+/* php_stream_prepare_fd_for_child() for descriptors 0-2, which a child spawned
+ * through a shell or popen() inherits. */
+PHPAPI void php_stream_prepare_stdio_for_child(void);
+
 PHPAPI php_stream *_php_stream_fopen_tmpfile(int dummy STREAMS_DC);
 #define php_stream_fopen_tmpfile()	_php_stream_fopen_tmpfile(0 STREAMS_CC)
 

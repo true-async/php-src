@@ -57,6 +57,12 @@ extern int php_get_uid_by_name(const char *name, uid_t *uid);
 extern int php_get_gid_by_name(const char *name, gid_t *gid);
 #endif
 
+/* Set once a descriptor was made blocking for a child: the open file is shared
+ * with the child from then on, so the stream layer no longer puts it back into
+ * non-blocking mode. The reactor copes with a blocking descriptor; its writes
+ * just complete synchronously. Process-wide, like the open files it guards. */
+static bool php_stdio_shared_with_child = false;
+
 #if defined(PHP_WIN32)
 # define PLAIN_WRAP_BUF_SIZE(st) ((unsigned int)(st > INT_MAX ? INT_MAX : st))
 # define fsync _commit
@@ -74,6 +80,43 @@ extern int php_get_gid_by_name(const char *name, gid_t *gid);
   extern int fdatasync(int);
 # endif
 #endif
+
+/* Puts a descriptor back into non-blocking mode after a synchronous fallback,
+ * unless a child may share its open file. */
+static void php_stdiop_rearm_nonblock(int fd)
+{
+	if (!php_stdio_shared_with_child) {
+		php_fd_set_nonblock(fd);
+	}
+}
+
+PHPAPI void php_stream_prepare_fd_for_child(int fd)
+{
+#ifndef PHP_WIN32
+	if (fd < 0) {
+		return;
+	}
+
+	const int flags = fcntl(fd, F_GETFL, 0);
+
+	if (flags != -1 && (flags & O_NONBLOCK)) {
+		fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+	}
+
+	php_stdio_shared_with_child = true;
+#else
+	(void) fd;
+#endif
+}
+
+PHPAPI void php_stream_prepare_stdio_for_child(void)
+{
+#ifndef PHP_WIN32
+	php_stream_prepare_fd_for_child(STDIN_FILENO);
+	php_stream_prepare_fd_for_child(STDOUT_FILENO);
+	php_stream_prepare_fd_for_child(STDERR_FILENO);
+#endif
+}
 
 /* parse standard "fopen" modes into open() flags */
 PHPAPI int php_stream_parse_fopen_modes(const char *mode, int *open_flags)
@@ -536,7 +579,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 		}
 
 		if (UNEXPECTED(data->sync_io_fallback)) {
-			php_fd_set_nonblock(data->fd);
+			php_stdiop_rearm_nonblock(data->fd);
 			data->sync_io_fallback = 0;
 		}
 
@@ -684,7 +727,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 		/* Restore non-blocking mode if a previous scheduler-context call
 		 * temporarily switched the fd to blocking. */
 		if (UNEXPECTED(data->sync_io_fallback)) {
-			php_fd_set_nonblock(data->fd);
+			php_stdiop_rearm_nonblock(data->fd);
 			data->sync_io_fallback = 0;
 		}
 
