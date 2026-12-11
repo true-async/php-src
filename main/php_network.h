@@ -366,6 +366,10 @@ PHPAPI int php_network_get_sock_name(php_socket_t sock,
 		socklen_t *addrlen
 		);
 
+/* Whether the socket is in the listening state. Returns false when the state
+ * cannot be read, which keeps the caller on its existing path. */
+PHPAPI bool php_network_socket_is_listening(php_socket_t socket);
+
 PHPAPI int php_network_get_peer_name(php_socket_t sock,
 		zend_string **textaddr,
 		struct sockaddr **addr,

@@ -227,6 +227,23 @@ static void socket_await_callback_resolve(
 	ZEND_ASYNC_RESUME_WITH_ERROR(coroutine, exception, false);
 }
 
+/* The system poll, which blocks the thread: for a caller that cannot suspend. */
+static int network_async_poll_now(php_pollfd *ufds, unsigned int nfds, int timeout)
+{
+#ifdef PHP_WIN32
+	return WSAPoll((WSAPOLLFD *) ufds, nfds, timeout);
+#else
+	return poll(ufds, nfds, timeout);
+#endif
+}
+
+/* A coroutine that is bailing out or has finished: exit() and a bailout destroy what it still
+ * holds, and a destructor that waits from there must not suspend it. */
+static zend_always_inline bool network_async_cannot_suspend(const zend_coroutine_t *coroutine)
+{
+	return ZEND_COROUTINE_IS_BAILOUT(coroutine) || ZEND_COROUTINE_IS_FINISHED(coroutine);
+}
+
 /**
  * Asynchronous await for single socket stream with reusable event handle.
  *
@@ -255,6 +272,15 @@ ZEND_API int network_async_await_stream_socket(php_netstream_data_t *netdata, as
 	if (UNEXPECTED(netdata == NULL)) {
 		errno = EBADF;
 		return -1;
+	}
+
+	/* A coroutine that is bailing out or has finished cannot suspend: exit() destroys the values
+	 * its finally handlers captured, and a socket closed among them waits here (the Windows close
+	 * linger). Suspending it corrupts the coroutine; the system poll waits instead. */
+	if (UNEXPECTED(network_async_cannot_suspend(coroutine))) {
+		php_pollfd pollfd = { .fd = netdata->socket, .events = (short) events, .revents = 0 };
+		const int n = network_async_poll_now(&pollfd, 1, php_tvtoto(timeout));
+		return n > 0 ? pollfd.revents : n;
 	}
 
 	/* The stream is being closed; nothing may park on it any more. */
@@ -646,11 +672,7 @@ ZEND_API int php_poll2_async(php_pollfd *ufds, unsigned int nfds, int timeout)
 	/* Zero timeout means non-blocking check — use synchronous poll
 	 * to avoid unnecessary coroutine suspend/resume overhead. */
 	if (timeout == 0) {
-#ifdef PHP_WIN32
-		return WSAPoll((WSAPOLLFD *) ufds, nfds, 0);
-#else
-		return poll(ufds, nfds, 0);
-#endif
+		return network_async_poll_now(ufds, nfds, 0);
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
@@ -658,6 +680,10 @@ ZEND_API int php_poll2_async(php_pollfd *ufds, unsigned int nfds, int timeout)
 	if (coroutine == NULL) {
 		errno = EINVAL;
 		return -1;
+	}
+
+	if (UNEXPECTED(network_async_cannot_suspend(coroutine))) {
+		return network_async_poll_now(ufds, nfds, timeout);
 	}
 
 	int result = 0;

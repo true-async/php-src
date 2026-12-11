@@ -3510,22 +3510,27 @@ static int php_openssl_sockop_close(php_stream *stream, int close_handle) /* {{{
 #endif
 		if (sslsock->s.socket != SOCK_ERR) {
 #ifdef PHP_WIN32
-			/* prevent more data from coming in */
-			shutdown(sslsock->s.socket, SHUT_RD);
+			/* A listening socket has no peer data to flush, and a writability it
+			 * never reports would hold the close for the whole timeout. The same
+			 * rule as php_sockop_close() in xp_socket.c. */
+			if (!php_network_socket_is_listening(sslsock->s.socket)) {
+				/* prevent more data from coming in */
+				shutdown(sslsock->s.socket, SHUT_RD);
 
-			/* try to make sure that the OS sends all data before we close the connection.
-			 * Essentially, we are waiting for the socket to become writeable, which means
-			 * that all pending data has been sent.
-			 * We use a small timeout which should encourage the OS to send the data,
-			 * but at the same time avoid hanging indefinitely.
-			 * */
-			if (ZEND_ASYNC_IS_ACTIVE) {
-				struct timeval tv = {0, 500000}; // 500ms
-				network_async_await_stream_socket(&sslsock->s, POLLOUT, &tv);
-			} else {
-				do {
-					n = php_pollfd_for_ms(sslsock->s.socket, POLLOUT, 500);
-				} while (n == -1 && php_socket_errno() == EINTR);
+				/* try to make sure that the OS sends all data before we close the connection.
+				 * Essentially, we are waiting for the socket to become writeable, which means
+				 * that all pending data has been sent.
+				 * We use a small timeout which should encourage the OS to send the data,
+				 * but at the same time avoid hanging indefinitely.
+				 * */
+				if (ZEND_ASYNC_IS_ACTIVE && !sslsock->s.is_sync) {
+					struct timeval tv = {0, 500000}; // 500ms
+					network_async_await_stream_socket(&sslsock->s, POLLOUT, &tv);
+				} else {
+					do {
+						n = php_pollfd_for_ms(sslsock->s.socket, POLLOUT, 500);
+					} while (n == -1 && php_socket_errno() == EINTR);
+				}
 			}
 #endif
 			if (sslsock->s.poll_event) {
