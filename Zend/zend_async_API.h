@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.27.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.28.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 27
+#define ZEND_ASYNC_API_VERSION_MINOR 28
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -120,12 +120,12 @@ typedef enum {
 #define ZEND_ASYNC_IO_CLOSED      (1 << 2)
 #define ZEND_ASYNC_IO_EOF         (1 << 3)
 #define ZEND_ASYNC_IO_APPEND      (1 << 4)
-/* Keep the descriptor when the io is disposed. It reaches only a descriptor the
- * reactor closes on its own account — a file, or a copy the reactor made — so a
- * descriptor a stream handle adopts is outside it: the backend owns such a
- * handle and closes what it adopted, this flag or not. A caller that must keep
- * a socket alive past the io therefore cannot; it hands the socket over, or
- * hands over a copy of its own and lives with two file descriptions. */
+/* Keep the caller's descriptor when the io is closed. Since ABI 0.28 a pipe or
+ * terminal handle works on a copy the reactor makes, so this flag keeps the
+ * caller's pipe, terminal or file descriptor and the reactor closes only its
+ * copy; without the flag the caller's descriptor is closed with the io. A TCP
+ * socket above 2 is still adopted by its handle and closed with it, this flag
+ * or not: a caller that must keep such a socket hands over a copy of its own. */
 #define ZEND_ASYNC_IO_PRESERVE_FD (1 << 5)
 #define ZEND_ASYNC_IO_OWNS_FD     (1 << 6) /* reactor owns crt_fd and must close it on dispose */
 /* A write on this stream handle completed with an error or was refused at
