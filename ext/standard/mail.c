@@ -571,6 +571,7 @@ PHPAPI bool php_mail(const char *to, const char *subject, const char *message, c
 	 * (e.g. the shell can't be executed) we explicitly set it to 0 to be
 	 * sure we don't catch any older errno value. */
 	errno = 0;
+	php_stream_prepare_stdio_for_child();
 	sendmail = popen(sendmail_cmd, "w");
 #endif
 	if (extra_cmd != NULL) {
