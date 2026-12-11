@@ -252,9 +252,7 @@ static ssize_t php_sockop_read(php_stream *stream, char *buf, size_t count)
 }
 
 
-/* Whether the socket is in the listening state. Returns false when the state
- * cannot be read, which keeps the caller on its existing path. */
-static bool php_sockop_is_listening(php_socket_t socket)
+PHPAPI bool php_network_socket_is_listening(php_socket_t socket)
 {
 	int accepting = 0;
 	socklen_t accepting_len = sizeof(accepting);
@@ -295,7 +293,7 @@ static int php_sockop_close(php_stream *stream, int close_handle)
 			 * the poll event it creates hands the descriptor to the event loop,
 			 * so the real closesocket() lands a loop turn later and the port
 			 * stays bound — long enough for the next bind() to be refused. */
-			const bool is_listening = php_sockop_is_listening(sock->socket);
+			const bool is_listening = php_network_socket_is_listening(sock->socket);
 
 			if (!is_listening) {
 				/* prevent more data from coming in */
@@ -636,7 +634,7 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 			 * have left; shut down, it leaves the listening state at once, and
 			 * the address can be bound again with SO_REUSEADDR. */
 			if (value && sock->socket != SOCK_ERR
-					&& (sock->is_sync || php_sockop_is_listening(sock->socket))) {
+					&& (sock->is_sync || php_network_socket_is_listening(sock->socket))) {
 				shutdown(sock->socket, SHUT_RDWR);
 			}
 
