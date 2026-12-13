@@ -49,6 +49,7 @@
  *************************************************************************/
 
 #include "php.h"
+#include "zend_async_API.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -146,13 +147,51 @@ static void ps_files_close(ps_files *data)
 	}
 }
 
+/* Takes the session file's lock. In a coroutine the wait is a poll on a timer:
+ * another coroutine of this process (a concurrent request with the same session)
+ * may hold the lock, and waiting for it in flock() would block the process and so
+ * the holder too. Returns -1 with errno set, or with an exception when the wait
+ * was cancelled. */
+static int ps_files_lock(int fd)
+{
+	int ret;
+
+	if (ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT && ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
+		zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+		while ((ret = flock(fd, LOCK_EX | LOCK_NB)) == -1) {
+			if (errno == EINTR) {
+				continue;
+			}
+			if (errno != EWOULDBLOCK) {
+				return -1;
+			}
+			zend_async_waker_new_with_timeout(coroutine, 10, NULL);
+			if (EG(exception)) {
+				return -1;
+			}
+			ZEND_ASYNC_SUSPEND();
+			zend_async_waker_clean(coroutine);
+			if (EG(exception)) {
+				return -1;
+			}
+		}
+		return ret;
+	}
+
+	do {
+		ret = flock(fd, LOCK_EX);
+	} while (ret == -1 && errno == EINTR);
+
+	return ret;
+}
+
 static void ps_files_open(ps_files *data, /* const */ zend_string *key)
 {
 	char buf[MAXPATHLEN];
 #if !defined(O_NOFOLLOW) || !defined(PHP_WIN32)
 	struct stat sbuf = {0};
 #endif
-	int ret;
 
 	if (data->fd < 0 || !data->last_key || !zend_string_equals(key, data->last_key)) {
 		if (data->last_key) {
@@ -203,9 +242,8 @@ static void ps_files_open(ps_files *data, /* const */ zend_string *key)
 				return;
 			}
 #endif
-			do {
-				ret = flock(data->fd, LOCK_EX);
-			} while (ret == -1 && errno == EINTR);
+			/* as before, a lock that cannot be taken is not reported */
+			ps_files_lock(data->fd);
 
 #ifdef F_SETFD
 # ifndef FD_CLOEXEC

@@ -49,6 +49,10 @@ BEGIN_EXTERN_C()
  * the next php_worker_request_end() puts it back. Call it exactly once before
  * each request: php_worker_request_end() consumes the record. */
 PHPAPI void php_worker_boot_done(void);
+/* A record of php_worker_boot_done() is pending: a request that starts now must
+ * not record another one. With requests side by side, one that ends while others
+ * run leaves its record to the next. */
+PHPAPI bool php_worker_has_baseline(void);
 
 /* A request starts. Call before its configuration is applied (before
  * sapi_activate()): the directives it changes are recorded from here and the

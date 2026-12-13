@@ -55,9 +55,17 @@ Tests: interleaved
       done: 10 requests of `sleep(1)` with `worker.concurrency = 10` finish in about
       1 s; each echoes its own `$_GET['id']` and header after the sleep
       tier: T2 · role: Critic
-      known: `core.output` swaps `OG()`, but in a coroutine the buffers live in its
-      async output context; the `streams` entry wipes `FG(stream_error_state)` at
-      END and does not move it on suspend (S1.1 critic, findings 4 and 5)
+      known: the `streams` entry wipes `FG(stream_error_state)` at END and does not
+      move it on suspend (S1.1 critic, finding 5); a fatal error or the memory limit
+      in any request ends every request of the child (the engine's fatal path is the
+      process's); `session.auto_start` starts no session with concurrency; with
+      concurrency `php_worker_handle_request()` returns once a request has started,
+      not once it is done; coroutines of a request run with no request state when
+      spawned in a root `Async\Scope` or `Async\Pool`, and garbage collected
+      destructors run in whichever request is current; requests dropped by a dying
+      script keep their non-memory resources (session file locks); kept connections
+      are not reused; `max_execution_time` is not enforced; a client slow to send
+      its FastCGI parameters holds up accepting for up to 5 s (S2.2 critic)
 
 ## S3 — Process management
 

@@ -389,9 +389,6 @@ ZEND_TLS struct {
 	fpm_worker_slot *slots;
 	int size;
 	int in_flight;
-	/* the boot state is recorded: php_worker_boot_done() was called and no
-	 * request ended alone since */
-	bool baseline;
 	/* the scoreboard counts the child as idle */
 	bool idle_reported;
 	/* the worker script waits for a free slot or for the last request */
@@ -508,44 +505,56 @@ static void fpm_worker_wake_waiter(void)
 	}
 }
 
-/* Calls the handler of the worker script. An exception it did not handle, or a
- * fatal error, may have left the application half way through something: the
- * request gets 500 and the script is restarted once the others are done. */
+/* Calls the handler of the worker script. An exception it did not handle may
+ * have left the application half way through something: it is reported, the
+ * request gets 500 and the script is restarted once the others are done. A fatal
+ * error is not caught: what it leaves (objects marked destructed, an unclean
+ * shutdown, the memory limit) is the process's, so it ends every request of the
+ * child, as it ends the script without concurrency. */
 static void fpm_worker_call_handler(fpm_worker_slot *slot)
 {
-	zend_execute_data *execute_data = EG(current_execute_data);
 	zval retval;
 
-	zend_try {
-		ZVAL_UNDEF(&retval);
-		zend_call_known_fcc(&slot->handler, &retval, 0, NULL, NULL);
-		zval_ptr_dtor(&retval);
+	ZVAL_UNDEF(&retval);
+	zend_call_known_fcc(&slot->handler, &retval, 0, NULL, NULL);
+	zval_ptr_dtor(&retval);
 
-		if (php_worker_ran_out_of_memory()) {
-			zend_bailout();
-		}
+	if (php_worker_ran_out_of_memory()) {
+		zend_bailout();
+	}
 
-		zend_object *exception = php_worker_take_exception();
+	zend_object *exception = php_worker_take_exception();
 
-		if (exception != NULL) {
-			if (instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
-				/* the request was cancelled (the script ends): nothing went wrong in it */
-				OBJ_RELEASE(exception);
-				if (!SG(headers_sent)) {
-					SG(sapi_headers).http_response_code = 503;
-				}
-			} else {
-				zend_exception_error(exception, E_ERROR);
-				zend_bailout();
-			}
-		}
-	} zend_catch {
-		EG(current_execute_data) = execute_data;
+	if (exception == NULL) {
+		return;
+	}
+
+	if (ZEND_ASYNC_GRACEFUL_SHUTDOWN
+			&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		/* the script ends and cancelled the request: nothing went wrong in it */
+		OBJ_RELEASE(exception);
 		if (!SG(headers_sent)) {
-			SG(sapi_headers).http_response_code = 500;
+			SG(sapi_headers).http_response_code = 503;
 		}
-		fpm_worker.restart = true;
-	} zend_end_try();
+		return;
+	}
+
+	zend_exception_error(exception, E_ERROR);
+	if (!SG(headers_sent)) {
+		SG(sapi_headers).http_response_code = 500;
+	}
+	fpm_worker.restart = true;
+}
+
+/* fpm_worker_enter_idle() for the process: a coroutine that has output buffers
+ * of its own would get the output layer activated in them instead (ASYNC_OG). */
+static void fpm_worker_enter_idle_outside_coroutine(void)
+{
+	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	ZEND_ASYNC_CURRENT_COROUTINE = NULL;
+	fpm_worker_enter_idle();
+	ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
 }
 
 /* The coroutine of one request: reads it, runs the handler, sends the response. */
@@ -560,10 +569,10 @@ static void fpm_worker_serve(void)
 	php_worker_counter_begin(&fpm_worker.counter);
 
 	/* Recorded before the request can give way: a request that is set aside
-	 * leaves the engine in the recorded state for the next one. */
-	if (!fpm_worker_async.baseline) {
+	 * leaves the engine in the recorded state for the next one. A request that
+	 * ended while others ran left a record for the next one. */
+	if (!php_worker_has_baseline()) {
 		php_worker_boot_done();
-		fpm_worker_async.baseline = true;
 	}
 
 	if (fpm_worker_read_request() && !fpm_status_handle_request()) {
@@ -573,11 +582,11 @@ static void fpm_worker_serve(void)
 		fpm_worker_call_handler(slot);
 	}
 
-	bool others_running = fpm_worker_async.in_flight > 1;
-
-	fpm_worker_end_request(others_running);
-	fpm_worker_async.baseline = others_running;
-	fpm_worker_enter_idle();
+	/* Shutdown functions and output handlers may give way, and other requests
+	 * start or end meanwhile: who else runs is known only once they are done. */
+	php_worker_request_complete();
+	fpm_worker_end_request(fpm_worker_async.in_flight > 1);
+	fpm_worker_enter_idle_outside_coroutine();
 
 	slot->bound = false;
 	zend_async_request_scope_forget(slot->scope);
@@ -716,7 +725,6 @@ static void fpm_worker_side_by_side_abandon(void)
 		return;
 	}
 
-	fpm_worker_async.baseline = false;
 	fpm_worker_async.waiter = NULL;
 
 	for (int i = 0; i < fpm_worker_async.size; i++) {

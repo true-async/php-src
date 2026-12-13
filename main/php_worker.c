@@ -150,6 +150,11 @@ PHPAPI void php_worker_boot_done(void)
 	php_worker_baseline_pending = true;
 }
 
+PHPAPI bool php_worker_has_baseline(void)
+{
+	return php_worker_baseline_pending;
+}
+
 PHPAPI void php_worker_request_begin(void)
 {
 	/* a request that starts has not set anything aside yet */
