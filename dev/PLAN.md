@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-13 · Active: S1
+Updated: 2026-12-13 · Active: S2
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -13,7 +13,7 @@ scheduler (`main/php_scheduler.c`), IO wait hook and offload pool replaced by th
 Not delivered: isolation of `$GLOBALS`, `static` and class static properties per
 Scope; worker threads (`worker.threads`).
 
-## S1 — Worker mode without concurrency  [in progress]
+## S1 — Worker mode without concurrency  [done]
 
 Goal: a pool with `worker.script` boots the application once per child and serves
 requests one after another from it.
@@ -27,7 +27,7 @@ Base: 55366bb0cd0
       the registry tests in `ext/zend_test/tests/request_*.phpt` pass; Zend/ and
       ext/standard suites show no failure the base does not have
       tier: T2 · role: Critic
-- [ ] S1.2 Pool directives `worker.script`, `worker.concurrency` and the worker loop in FPM
+- [x] S1.2 (ea0b3096c74) Pool directives `worker.script`, `worker.concurrency` and the worker loop in FPM
       done: an FPM test with a worker script that counts its requests in a global:
       three requests answer 1, 2, 3, each with its own `$_GET` value and header
       tier: T2 · role: Critic
