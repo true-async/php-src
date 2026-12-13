@@ -240,9 +240,9 @@ static fcgi_logger fcgi_log;
 #define FCGI_IDLE_INTERVAL 500
 
 #if EAGAIN == EWOULDBLOCK
-# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN)
+# define FCGI_WOULD_BLOCK(error) ((error) == EAGAIN)
 #else
-# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN || (error) == EWOULDBLOCK)
+# define FCGI_WOULD_BLOCK(error) ((error) == EAGAIN || (error) == EWOULDBLOCK)
 #endif
 
 static HashTable fcgi_mgmt_vars;
@@ -912,6 +912,38 @@ void fcgi_destroy_request(fcgi_request *req) {
 	free(req);
 }
 
+#ifndef _WIN32
+/* Once the script runs coroutines, a wait for the client suspends only the
+ * coroutine that waits: php_pollfd_for_ms() waits in the reactor then. */
+static inline bool fcgi_waits_in_reactor(void)
+{
+	return ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
+}
+
+/* Waits for "events" on "fd" as long as a blocking call would. Returns false on
+ * an error, e.g. when the waiting coroutine is cancelled. */
+static bool fcgi_wait_for(int fd, int events)
+{
+	while (1) {
+		int ret = php_pollfd_for_ms(fd, events, FCGI_IDLE_INTERVAL);
+
+		if (ret > 0) {
+			return true;
+		}
+		if (ret < 0 && errno != EINTR) {
+			return false;
+		}
+	}
+}
+
+# ifdef MSG_NOSIGNAL
+#  define FCGI_MSG_NOSIGNAL MSG_NOSIGNAL
+# else
+/* SIGPIPE is ignored by the SAPIs, as for write() */
+#  define FCGI_MSG_NOSIGNAL 0
+# endif
+#endif
+
 static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t count)
 {
 	int    ret;
@@ -942,7 +974,18 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 			}
 		}
 #else
-		ret = write(req->fd, ((char*)buf)+n, count-n);
+		if (fcgi_waits_in_reactor()) {
+			ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | FCGI_MSG_NOSIGNAL);
+			if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
+				if (!fcgi_wait_for(req->fd, POLLOUT)) {
+					req->write_failed = 1;
+					return -1;
+				}
+				continue;
+			}
+		} else {
+			ret = write(req->fd, ((char*)buf)+n, count-n);
+		}
 #endif
 		if (ret > 0) {
 			n += ret;
@@ -980,7 +1023,17 @@ static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 			}
 		}
 #else
-		ret = read(req->fd, ((char*)buf)+n, count-n);
+		if (fcgi_waits_in_reactor()) {
+			ret = recv(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT);
+			if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
+				if (!fcgi_wait_for(req->fd, POLLIN)) {
+					return -1;
+				}
+				continue;
+			}
+		} else {
+			ret = read(req->fd, ((char*)buf)+n, count-n);
+		}
 #endif
 		if (ret > 0) {
 			n += ret;
@@ -1306,8 +1359,9 @@ void fcgi_close(fcgi_request *req, int force, int destroy)
 			char buf[8];
 
 			shutdown(req->fd, SHUT_WR);
-			/* read any remaining data, it may be omitted */
-			while (recv(req->fd, buf, sizeof(buf), 0) > 0) {}
+			/* read any remaining data, it may be omitted; a client that keeps
+			 * its end open must not hold up the other coroutines */
+			while (recv(req->fd, buf, sizeof(buf), fcgi_waits_in_reactor() ? MSG_DONTWAIT : 0) > 0) {}
 		}
 		close(req->fd);
 #endif
@@ -1370,11 +1424,14 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
 	req->idle = idle;
 #ifndef _WIN32
 	if (idle) {
-		/* Linux applies this to accept(). Elsewhere accept() keeps blocking and
-		 * the hook is only called on kept connections. */
-		struct timeval timeout = {0, FCGI_IDLE_INTERVAL * 1000};
+		/* accept() returns at once and the wait for a connection is a poll, which
+		 * can wait in the reactor. The flag is on the socket all children of the
+		 * pool share, and a reload passes it on: accept() below copes with it. */
+		int flags = fcntl(req->listen_socket, F_GETFL);
 
-		setsockopt(req->listen_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		if (flags >= 0 && !(flags & O_NONBLOCK)) {
+			fcntl(req->listen_socket, F_SETFL, flags | O_NONBLOCK);
+		}
 	}
 #endif
 }
@@ -1446,17 +1503,14 @@ int fcgi_accept_request(fcgi_request *req)
 						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
 						FCGI_UNLOCK(req->listen_socket);
 
-						/* only happens once fcgi_request_set_idle_hook() put a
-						 * timeout on the socket, which a reload passes on */
-						if (req->fd >= 0 || in_shutdown || !FCGI_ACCEPT_TIMED_OUT(errno)) {
+						/* only on a non-blocking socket, see fcgi_request_set_idle_hook() */
+						if (req->fd >= 0 || in_shutdown || !FCGI_WOULD_BLOCK(errno)) {
 							break;
 						}
+						php_pollfd_for_ms(req->listen_socket, POLLIN, req->idle ? FCGI_IDLE_INTERVAL : 1000);
 						if (req->idle && !req->idle()) {
 							req->idle_accepting = true;
 							return -1;
-						}
-						if (!req->idle) {
-							php_pollfd_for_ms(req->listen_socket, POLLIN, 1000);
 						}
 					}
 
@@ -1493,12 +1547,13 @@ int fcgi_accept_request(fcgi_request *req)
 #else
 				if (req->fd >= 0) {
 					int ret;
-					/* An accepted socket inherits the receive timeout the idle
-					 * hook puts on the listening socket, which a reload passes
-					 * on. A slow request body must not run into it. */
-					struct timeval no_timeout = {0, 0};
+					/* BSDs pass O_NONBLOCK of the listening socket on; the reads
+					 * and writes of a request expect a blocking socket */
+					int flags = fcntl(req->fd, F_GETFL);
 
-					setsockopt(req->fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+					if (flags >= 0 && (flags & O_NONBLOCK)) {
+						fcntl(req->fd, F_SETFL, flags & ~O_NONBLOCK);
+					}
 
 					do {
 						errno = 0;

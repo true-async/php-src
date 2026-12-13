@@ -340,6 +340,15 @@ static bool fpm_worker_accept(bool (*idle)(void))
 	return accepted;
 }
 
+/* The script is told to end. Coroutines it left running would keep the engine
+ * request, and the child, alive: cancel them as Async\graceful_shutdown() does. */
+static void fpm_worker_end_coroutines(void)
+{
+	if (ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT) {
+		ZEND_ASYNC_SHUTDOWN();
+	}
+}
+
 /* {{{ Waits for the next request and passes control to the handler */
 PHP_FUNCTION(php_worker_handle_request)
 {
@@ -364,6 +373,7 @@ PHP_FUNCTION(php_worker_handle_request)
 	/* The script did not leave its loop when told to: end it, or the child would
 	 * spin here without ever accepting again. */
 	if (fpm_worker.stop_reported) {
+		fpm_worker_end_coroutines();
 		zend_throw_unwind_exit();
 		RETURN_THROWS();
 	}
@@ -385,6 +395,7 @@ PHP_FUNCTION(php_worker_handle_request)
 
 	if (!accepted) {
 		fpm_worker.stop_reported = true;
+		fpm_worker_end_coroutines();
 		RETURN_FALSE;
 	}
 
