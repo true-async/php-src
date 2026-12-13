@@ -1398,6 +1398,14 @@ void fpm_main_init_request_info(fcgi_request *request)
 	init_request_info();
 }
 
+int fpm_main_swap_request_body_fd(int fd)
+{
+	int previous = request_body_fd;
+
+	request_body_fd = fd;
+	return previous;
+}
+
 void fpm_main_close_request_body(void)
 {
 	if (UNEXPECTED(request_body_fd >= 0)) {
@@ -1856,7 +1864,7 @@ int main(int argc, char *argv[])
 		const char *worker_script = fpm_php_worker_script();
 
 		if (worker_script) {
-			fpm_worker_run(request, worker_script, max_requests);
+			fpm_worker_run(request, worker_script, max_requests, fpm_php_worker_concurrency());
 		} else while (EXPECTED(fcgi_accept_request(request) >= 0)) {
 			char *primary_script = NULL;
 			request_body_fd = -1;

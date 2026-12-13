@@ -15,8 +15,7 @@
  *
  * A pool with "worker.script" set runs that script once per child process. The
  * script boots the application and then calls php_worker_handle_request() in a loop,
- * so the booted state stays in memory. A child still serves one request at a
- * time.
+ * so the booted state stays in memory.
  *
  * The whole life of the worker script is one PHP request as far as the engine
  * is concerned. php_worker_handle_request() resets the per request part of the state
@@ -25,8 +24,8 @@
  * Between requests the SAPI and the output layer are kept activated but
  * "unbound": header() and echo are harmless and nothing reaches a client.
  *
- * Serving several requests at once ("worker.concurrency" above 1) is not here
- * yet: the configuration refuses it.
+ * With "worker.concurrency" above 1 a child serves several requests at once, see
+ * "Requests side by side" below.
  */
 
 #include "fpm_config.h"
@@ -81,6 +80,12 @@ ZEND_TLS struct {
 	/* php_worker_handle_request() returned false: the script has to end */
 	bool stop_reported;
 } fpm_worker;
+
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+static bool fpm_worker_side_by_side(void);
+#else
+# define fpm_worker_side_by_side() false
+#endif
 
 /* The child has to exit. */
 static void fpm_worker_stop(void)
@@ -161,10 +166,14 @@ static void fpm_worker_bind(void)
 		php_worker_request_begin();
 		sapi_activate();
 
-		if (PG(max_input_time) == -1) {
-			zend_set_timeout(EG(timeout_seconds), 1);
-		} else {
-			zend_set_timeout(PG(max_input_time), 1);
+		/* the timer is the process's: with requests side by side it would stop
+		 * whichever request happens to run when it fires */
+		if (!fpm_worker_side_by_side()) {
+			if (PG(max_input_time) == -1) {
+				zend_set_timeout(EG(timeout_seconds), 1);
+			} else {
+				zend_set_timeout(PG(max_input_time), 1);
+			}
 		}
 
 		if (PG(expose_php)) {
@@ -197,12 +206,13 @@ static void fpm_worker_count_request(void)
 	}
 }
 
-static void fpm_worker_end_request(void)
+/* others_running: requests other than this one are in flight */
+static void fpm_worker_end_request(bool others_running)
 {
 	fpm_worker_count_request();
 
 	/* also after requests FPM answered itself: their superglobals were imported */
-	php_worker_request_end(false);
+	php_worker_request_end(others_running);
 
 	/* a shutdown function or destructor may have run out of memory */
 	if (php_worker_ran_out_of_memory()) {
@@ -332,7 +342,7 @@ static bool fpm_worker_accept(bool (*idle)(void))
 			break;
 		}
 
-		fpm_worker_end_request();
+		fpm_worker_end_request(false);
 		fpm_worker_enter_idle();
 	}
 
@@ -340,6 +350,416 @@ static bool fpm_worker_accept(bool (*idle)(void))
 
 	return accepted;
 }
+
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+/* Requests side by side --------------------------------------------------------
+ *
+ * With "worker.concurrency" above 1, php_worker_handle_request() accepts a
+ * connection into a free slot, starts its request in a coroutine of a Scope of
+ * its own and returns: the worker script's loop accepts the next connection while
+ * the first request runs. The Scope is the request, the coroutines it spawns
+ * belong to it.
+ *
+ * The engine globals hold the state of one request at a time. When the scheduler
+ * moves to a coroutine of another request, fpm_worker_request_switch() sets the
+ * state of the request that ran aside in its slot (php_request_context) and
+ * brings back the state of the other one. Coroutines outside of any request, the
+ * worker script itself among them, run in the state between two requests.
+ *
+ * Kept connections are not reused: a free slot waits on the listen socket only.
+ */
+
+typedef struct {
+	fcgi_request *request;
+	/* the request's Scope; NULL while the slot is free */
+	zend_async_scope_t *scope;
+	/* the handler the worker script passed */
+	zend_fcall_info_cache handler;
+	/* the state of the request while another one runs */
+	php_request_context *context;
+	/* the request left the state between two requests: its state is either
+	 * in the engine or in context */
+	bool bound;
+	/* what fpm_worker keeps of the request, while it is set aside */
+	bool counted;
+	int request_body_fd;
+} fpm_worker_slot;
+
+ZEND_TLS struct {
+	fpm_worker_slot *slots;
+	int size;
+	int in_flight;
+	/* the boot state is recorded: php_worker_boot_done() was called and no
+	 * request ended alone since */
+	bool baseline;
+	/* the scoreboard counts the child as idle */
+	bool idle_reported;
+	/* the worker script waits for a free slot or for the last request */
+	zend_coroutine_t *waiter;
+} fpm_worker_async;
+
+static bool fpm_worker_side_by_side(void)
+{
+	return fpm_worker_async.slots != NULL;
+}
+
+static fpm_worker_slot *fpm_worker_slot_of(const zend_async_scope_t *scope)
+{
+	if (scope == NULL) {
+		return NULL;
+	}
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		if (fpm_worker_async.slots[i].scope == scope) {
+			return &fpm_worker_async.slots[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* zend_async_request_switch_handler. A Scope that is in no slot is a request
+ * that ended: its coroutines that are still alive run with no request. */
+static void fpm_worker_request_switch(zend_async_scope_t *from, zend_async_scope_t *to)
+{
+	fpm_worker_slot *leaving = fpm_worker_slot_of(from);
+	fpm_worker_slot *entering = fpm_worker_slot_of(to);
+
+	if (leaving == entering) {
+		return;
+	}
+
+	/* The coroutine about to run may have output buffers of its own, which
+	 * php_output_activate() and the others would reach through ASYNC_OG():
+	 * the state that moves here is the process's (OG). */
+	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	ZEND_ASYNC_CURRENT_COROUTINE = NULL;
+
+	if (leaving != NULL && leaving->bound) {
+		leaving->counted = fpm_worker.counter.counted;
+		leaving->request_body_fd = fpm_main_swap_request_body_fd(-1);
+		fpm_worker.in_request = false;
+		php_request_context_suspend(leaving->context);
+	}
+
+	if (entering != NULL && entering->bound) {
+		php_request_context_resume(entering->context);
+		fpm_worker.counter.counted = entering->counted;
+		fpm_main_swap_request_body_fd(entering->request_body_fd);
+		fpm_worker.request = entering->request;
+		fpm_worker.in_request = true;
+	}
+
+	ZEND_ASYNC_CURRENT_COROUTINE = coroutine;
+}
+
+/* The scoreboard sees the child busy while any request is in flight, and idle
+ * only when none is: the process manager stops idle children. */
+static void fpm_worker_report_idle(void)
+{
+	if (fpm_worker_async.in_flight == 0 && !fpm_worker_async.idle_reported) {
+		fpm_request_accepting();
+		fpm_worker_async.idle_reported = true;
+	}
+}
+
+static void fpm_worker_report_busy(void)
+{
+	if (fpm_worker_async.idle_reported) {
+		fpm_request_reading_headers();
+		fpm_worker_async.idle_reported = false;
+	}
+}
+
+static bool fpm_worker_draining(void)
+{
+	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown();
+}
+
+static bool fpm_worker_accept_side_by_side_idle(void)
+{
+	return !fpm_worker_draining() && fpm_worker_accept_idle();
+}
+
+/* The worker script waits until a request ends, at most the idle interval. */
+static void fpm_worker_wait_for_request_end(void)
+{
+	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	zend_async_waker_new_with_timeout(coroutine, 500, NULL);
+	if (EG(exception)) {
+		return;
+	}
+
+	fpm_worker_async.waiter = coroutine;
+	ZEND_ASYNC_SUSPEND();
+	fpm_worker_async.waiter = NULL;
+	zend_async_waker_clean(coroutine);
+}
+
+static void fpm_worker_wake_waiter(void)
+{
+	zend_coroutine_t *waiter = fpm_worker_async.waiter;
+
+	if (waiter != NULL) {
+		fpm_worker_async.waiter = NULL;
+		ZEND_ASYNC_RESUME(waiter);
+	}
+}
+
+/* Calls the handler of the worker script. An exception it did not handle, or a
+ * fatal error, may have left the application half way through something: the
+ * request gets 500 and the script is restarted once the others are done. */
+static void fpm_worker_call_handler(fpm_worker_slot *slot)
+{
+	zend_execute_data *execute_data = EG(current_execute_data);
+	zval retval;
+
+	zend_try {
+		ZVAL_UNDEF(&retval);
+		zend_call_known_fcc(&slot->handler, &retval, 0, NULL, NULL);
+		zval_ptr_dtor(&retval);
+
+		if (php_worker_ran_out_of_memory()) {
+			zend_bailout();
+		}
+
+		zend_object *exception = php_worker_take_exception();
+
+		if (exception != NULL) {
+			if (instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+				/* the request was cancelled (the script ends): nothing went wrong in it */
+				OBJ_RELEASE(exception);
+				if (!SG(headers_sent)) {
+					SG(sapi_headers).http_response_code = 503;
+				}
+			} else {
+				zend_exception_error(exception, E_ERROR);
+				zend_bailout();
+			}
+		}
+	} zend_catch {
+		EG(current_execute_data) = execute_data;
+		if (!SG(headers_sent)) {
+			SG(sapi_headers).http_response_code = 500;
+		}
+		fpm_worker.restart = true;
+	} zend_end_try();
+}
+
+/* The coroutine of one request: reads it, runs the handler, sends the response. */
+static void fpm_worker_serve(void)
+{
+	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
+
+	fpm_worker.request = slot->request;
+	fpm_worker_leave_idle();
+	slot->bound = true;
+	fpm_worker.in_request = true;
+	php_worker_counter_begin(&fpm_worker.counter);
+
+	/* Recorded before the request can give way: a request that is set aside
+	 * leaves the engine in the recorded state for the next one. */
+	if (!fpm_worker_async.baseline) {
+		php_worker_boot_done();
+		fpm_worker_async.baseline = true;
+	}
+
+	if (fpm_worker_read_request() && !fpm_status_handle_request()) {
+		PG(ignore_user_abort) = 1;
+		fpm_request_executing();
+		EG(exit_status) = 0;
+		fpm_worker_call_handler(slot);
+	}
+
+	bool others_running = fpm_worker_async.in_flight > 1;
+
+	fpm_worker_end_request(others_running);
+	fpm_worker_async.baseline = others_running;
+	fpm_worker_enter_idle();
+
+	slot->bound = false;
+	zend_async_request_scope_forget(slot->scope);
+	slot->scope = NULL;
+	zend_fcc_dtor(&slot->handler);
+
+	fpm_worker_async.in_flight--;
+	fpm_worker_report_idle();
+	fpm_worker_wake_waiter();
+}
+
+static fpm_worker_slot *fpm_worker_free_slot(void)
+{
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		if (fpm_worker_async.slots[i].scope == NULL) {
+			return &fpm_worker_async.slots[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* Accepts a connection into slot and reads its FastCGI parameters. */
+static bool fpm_worker_accept_into(fpm_worker_slot *slot)
+{
+	fcgi_request_set_idle_hook(slot->request, fpm_worker_accept_side_by_side_idle);
+	int accepted = fcgi_accept_request(slot->request);
+	fcgi_request_set_idle_hook(slot->request, NULL);
+
+	if (accepted < 0) {
+		/* a cancelled wait is the script's business, not a reason to stop */
+		if (!fpm_worker_draining() && !fpm_worker_opcache_wants_restart() && !EG(exception)) {
+			fpm_worker_stop();
+		}
+		return false;
+	}
+
+	fcgi_request_set_keep(slot->request, 0);
+	return true;
+}
+
+static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handler)
+{
+	zend_async_scope_t *scope = ZEND_ASYNC_NEW_SCOPE(ZEND_ASYNC_CURRENT_SCOPE);
+
+	if (scope == NULL) {
+		return false;
+	}
+
+	scope->request_scope = scope;
+
+	zend_coroutine_t *coroutine = ZEND_ASYNC_SPAWN_WITH(scope);
+
+	if (coroutine == NULL) {
+		return false;
+	}
+
+	coroutine->internal_entry = fpm_worker_serve;
+	coroutine->extended_data = slot;
+	slot->scope = scope;
+	zend_fcc_dup(&slot->handler, handler);
+	fpm_worker_async.in_flight++;
+
+	return true;
+}
+
+/* php_worker_handle_request() with requests side by side: true once a request
+ * has started, false when the script has to end and no request is left. */
+static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
+{
+	while (true) {
+		if (fpm_worker_opcache_wants_restart()) {
+			fpm_worker.restart = fpm_worker.opcache_restart = true;
+		}
+
+		fpm_worker_slot *slot = fpm_worker_draining() ? NULL : fpm_worker_free_slot();
+
+		if (slot == NULL) {
+			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0) {
+				return false;
+			}
+			fpm_worker_wait_for_request_end();
+			if (EG(exception)) {
+				return false;
+			}
+			continue;
+		}
+
+		fpm_worker_report_idle();
+
+		if (!fpm_worker_accept_into(slot)) {
+			if (EG(exception)) {
+				return false;
+			}
+			continue;
+		}
+
+		if (!fpm_worker_start(slot, handler)) {
+			zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a request", (int) getpid());
+			fcgi_finish_request(slot->request, 1);
+			if (EG(exception)) {
+				return false;
+			}
+			continue;
+		}
+
+		return true;
+	}
+}
+
+static void fpm_worker_side_by_side_init(int concurrency)
+{
+	fpm_worker_async.size = concurrency;
+	fpm_worker_async.slots = pecalloc(concurrency, sizeof(fpm_worker_slot), 1);
+
+	for (int i = 0; i < concurrency; i++) {
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		/* the scoreboard is kept for the child as a whole, see fpm_worker_report_idle() */
+		slot->request = fcgi_init_request(fcgi_request_get_listen_socket(fpm_worker.request),
+			fpm_worker_report_idle, fpm_worker_report_busy, NULL);
+		fcgi_request_set_async(slot->request, true);
+		slot->context = php_request_context_create();
+		slot->request_body_fd = -1;
+	}
+
+	zend_async_request_switch_handler = fpm_worker_request_switch;
+}
+
+/* The engine request of the worker script ends. A request still in a slot
+ * (the script died under it) is dropped: its state was freed with the engine
+ * request. */
+static void fpm_worker_side_by_side_abandon(void)
+{
+	if (!fpm_worker_side_by_side()) {
+		return;
+	}
+
+	fpm_worker_async.baseline = false;
+	fpm_worker_async.waiter = NULL;
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot->scope == NULL) {
+			continue;
+		}
+
+		zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, its connection is closed",
+			(int) getpid());
+		fcgi_close(slot->request, 1, 0);
+		if (slot->request_body_fd >= 0) {
+			close(slot->request_body_fd);
+		}
+		/* the context points into the freed request: it is not destroyed, but replaced */
+		slot->context = php_request_context_create();
+		memset(&slot->handler, 0, sizeof(slot->handler));
+		slot->scope = NULL;
+		slot->bound = false;
+		slot->request_body_fd = -1;
+	}
+
+	fpm_worker_async.in_flight = 0;
+	fpm_worker_report_idle();
+}
+
+static void fpm_worker_side_by_side_shutdown(void)
+{
+	zend_async_request_switch_handler = NULL;
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		fcgi_destroy_request(slot->request);
+		php_request_context_destroy(slot->context);
+	}
+
+	pefree(fpm_worker_async.slots, 1);
+	fpm_worker_async.slots = NULL;
+	fpm_worker_async.size = 0;
+}
+#endif
 
 /* The main coroutine, the worker script itself, is over. Coroutines it left
  * running would keep the engine request, and the child, alive: cancel them as
@@ -392,6 +812,23 @@ PHP_FUNCTION(php_worker_handle_request)
 
 	zend_unset_timeout();
 
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+	if (fpm_worker_side_by_side()) {
+		fpm_worker.accepting = true;
+		bool started = fpm_worker_dispatch(&fcc);
+		fpm_worker.accepting = false;
+
+		if (started) {
+			RETURN_TRUE;
+		}
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
+		fpm_worker.stop_reported = true;
+		RETURN_FALSE;
+	}
+#endif
+
 	fpm_worker.accepting = true;
 	bool accepted = fpm_worker_accept(fpm_worker_accept_idle);
 	fpm_worker.accepting = false;
@@ -434,7 +871,7 @@ PHP_FUNCTION(php_worker_handle_request)
 		zend_bailout();
 	}
 
-	fpm_worker_end_request();
+	fpm_worker_end_request(false);
 	fpm_worker_enter_idle();
 
 	RETURN_TRUE;
@@ -492,6 +929,9 @@ static void fpm_worker_end_script_request(void)
 
 	/* the engine shutdown restores every directive and resets every module */
 	php_worker_request_abort();
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+	fpm_worker_side_by_side_abandon();
+#endif
 	php_request_shutdown((void *) 0);
 
 	if (interrupted) {
@@ -513,18 +953,29 @@ static void fpm_worker_fail_request(const char *script)
 	if (fpm_worker_accept(NULL)) {
 		zlog(ZLOG_ERROR, "worker script '%s' did not call php_worker_handle_request()", script);
 		SG(sapi_headers).http_response_code = 500;
-		fpm_worker_end_request();
+		fpm_worker_end_request(false);
 		fpm_worker_enter_idle();
 	}
 
 	fpm_worker_end_script_request();
 }
 
-void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
+void fpm_worker_run(fcgi_request *request, const char *script, int max_requests, int concurrency)
 {
 	fpm_worker.request = request;
 	fpm_worker.counter.max_requests = max_requests;
 	fcgi_request_set_async(request, true);
+
+	if (concurrency > 1) {
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+		if (ZEND_ASYNC_IS_ENABLED()) {
+			fpm_worker_side_by_side_init(concurrency);
+		} else {
+			zlog(ZLOG_WARNING, "child %d: worker.concurrency needs the async extension, requests are served one at a time",
+				(int) getpid());
+		}
+#endif
+	}
 
 	/* what a suspended request leaves behind is the state between two requests */
 	php_request_context_set_idle(fpm_worker_enter_idle, fpm_worker_leave_idle);
@@ -549,6 +1000,8 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 			}
 		}
 
+		/* requests side by side left the last slot's here */
+		fpm_worker.request = request;
 		fpm_worker.ready = false;
 		fpm_worker.restart = false;
 		fpm_worker.stop_reported = false;
@@ -576,6 +1029,12 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 	if (fpm_worker_requests_exhausted()) {
 		fcgi_finish_request(request, 0);
 	}
+
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+	if (fpm_worker_side_by_side()) {
+		fpm_worker_side_by_side_shutdown();
+	}
+#endif
 
 	fpm_worker.request = NULL;
 }

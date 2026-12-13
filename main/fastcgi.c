@@ -1500,6 +1500,11 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
 #endif
 }
 
+int fcgi_request_get_listen_socket(fcgi_request *req)
+{
+	return req->listen_socket;
+}
+
 bool fcgi_request_wait(fcgi_request *req, int timeout)
 {
 #ifdef _WIN32

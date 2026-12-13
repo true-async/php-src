@@ -1218,10 +1218,18 @@ static int fpm_conf_process_all_pools(void)
 			efree(path);
 		}
 
-		if (wp->config->worker_concurrency > 1) {
-			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency above 1 is not supported yet", wp->config->name);
+		if (wp->config->worker_concurrency < 0) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency must be a positive value", wp->config->name);
 			return -1;
 		}
+
+#ifndef ZEND_ASYNC_REQUEST_SWITCH
+		if (wp->config->worker_concurrency > 1) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency above 1 needs PHP built with --enable-async-request-switch",
+				wp->config->name);
+			return -1;
+		}
+#endif
 
 		/* env[], php_value[], php_admin_values[] */
 		if (!wp->config->chroot) {

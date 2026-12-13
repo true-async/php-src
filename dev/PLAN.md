@@ -13,6 +13,11 @@ scheduler (`main/php_scheduler.c`), IO wait hook and offload pool replaced by th
 Not delivered: isolation of `$GLOBALS`, `static` and class static properties per
 Scope; worker threads (`worker.threads`).
 
+Where: branch `true-async-fpm` of php-src and of php-async, experimental (Edmond,
+2026-12-13: free to change anything there). `worker.concurrency > 1` needs PHP built
+with `--enable-async-request-switch`: the scheduler reports a change of request Scope
+through `zend_async_request_switch_handler` only in that build.
+
 ## S1 — Worker mode without concurrency  [done]
 
 Goal: a pool with `worker.script` boots the application once per child and serves
