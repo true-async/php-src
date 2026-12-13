@@ -225,6 +225,11 @@ struct _fcgi_request {
 	fcgi_req_hook  hook;
 
 	bool           (*idle)(void);
+	/* see fcgi_request_set_async() */
+	bool           async;
+	/* the coroutine in the middle of a record of this request, and how deep */
+	zend_coroutine_t *io_owner;
+	uint32_t       io_depth;
 	/* the idle hook gave up while waiting for a connection */
 	bool           idle_accepting;
 
@@ -913,19 +918,20 @@ void fcgi_destroy_request(fcgi_request *req) {
 }
 
 #ifndef _WIN32
-/* Once the script runs coroutines, a wait for the client suspends only the
- * coroutine that waits: php_pollfd_for_ms() waits in the reactor then. */
-static inline bool fcgi_waits_in_reactor(void)
+/* Once a worker script runs coroutines, a wait for the client suspends only the
+ * coroutine that waits: php_pollfd_for_ms() with a timeout waits in the reactor. */
+static inline bool fcgi_waits_in_reactor(const fcgi_request *req)
 {
-	return ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
+	return req->async && ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
 }
 
-/* Waits for "events" on "fd" as long as a blocking call would. Returns false on
- * an error, e.g. when the waiting coroutine is cancelled. */
-static bool fcgi_wait_for(int fd, int events)
+/* Waits for "events" on the connection as long as a blocking call would. Returns
+ * false on an error, e.g. when the waiting coroutine is cancelled. */
+static bool fcgi_wait_for(const fcgi_request *req, int events)
 {
 	while (1) {
-		int ret = php_pollfd_for_ms(fd, events, FCGI_IDLE_INTERVAL);
+		/* -1 is a plain poll(), never the reactor */
+		int ret = php_pollfd_for_ms(req->fd, events, fcgi_waits_in_reactor(req) ? FCGI_IDLE_INTERVAL : -1);
 
 		if (ret > 0) {
 			return true;
@@ -943,6 +949,39 @@ static bool fcgi_wait_for(int fd, int events)
 #  define FCGI_MSG_NOSIGNAL 0
 # endif
 #endif
+
+/* Coroutines of one request share its connection, and a record is written or
+ * read in several calls that may each wait: a second coroutine waits until the
+ * first one is done with the request. Re-entrant for the coroutine that owns it.
+ * Returns false when the wait failed, e.g. the coroutine was cancelled. */
+static bool fcgi_io_enter(fcgi_request *req)
+{
+	if (req->async && ZEND_ASYNC_IS_ACTIVE) {
+		zend_coroutine_t *self = ZEND_ASYNC_CURRENT_COROUTINE;
+
+		while (req->io_depth > 0 && req->io_owner != self) {
+			if (self == NULL || ZEND_ASYNC_IS_SCHEDULER_CONTEXT) {
+				return false;
+			}
+			ZEND_ASYNC_ENQUEUE_COROUTINE(self);
+			ZEND_ASYNC_SUSPEND();
+			zend_async_waker_clean(self);
+			if (EG(exception)) {
+				return false;
+			}
+		}
+		req->io_owner = self;
+	}
+	req->io_depth++;
+	return true;
+}
+
+static void fcgi_io_leave(fcgi_request *req)
+{
+	if (--req->io_depth == 0) {
+		req->io_owner = NULL;
+	}
+}
 
 static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t count)
 {
@@ -974,17 +1013,18 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 			}
 		}
 #else
-		if (fcgi_waits_in_reactor()) {
-			ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | FCGI_MSG_NOSIGNAL);
-			if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
-				if (!fcgi_wait_for(req->fd, POLLOUT)) {
-					req->write_failed = 1;
-					return -1;
-				}
-				continue;
-			}
-		} else {
+		/* never blocks, whatever O_NONBLOCK says: the reactor sets it on a socket
+		 * it waits on, and a classic request may have waited there */
+		ret = send(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT | FCGI_MSG_NOSIGNAL);
+		if (ret < 0 && errno == ENOTSOCK) {
 			ret = write(req->fd, ((char*)buf)+n, count-n);
+		}
+		if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
+			if (!fcgi_wait_for(req, POLLOUT)) {
+				req->write_failed = 1;
+				return -1;
+			}
+			continue;
 		}
 #endif
 		if (ret > 0) {
@@ -1023,16 +1063,16 @@ static inline ssize_t safe_read(fcgi_request *req, void *buf, size_t count)
 			}
 		}
 #else
-		if (fcgi_waits_in_reactor()) {
-			ret = recv(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT);
-			if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
-				if (!fcgi_wait_for(req->fd, POLLIN)) {
-					return -1;
-				}
-				continue;
-			}
-		} else {
+		/* see safe_write() */
+		ret = recv(req->fd, ((char*)buf)+n, count-n, MSG_DONTWAIT);
+		if (ret < 0 && errno == ENOTSOCK) {
 			ret = read(req->fd, ((char*)buf)+n, count-n);
+		}
+		if (ret < 0 && FCGI_WOULD_BLOCK(errno)) {
+			if (!fcgi_wait_for(req, POLLIN)) {
+				return -1;
+			}
+			continue;
 		}
 #endif
 		if (ret > 0) {
@@ -1269,7 +1309,22 @@ static int fcgi_read_request(fcgi_request *req)
 	return 1;
 }
 
+static int fcgi_read_body(fcgi_request *req, char *str, int len);
+
 int fcgi_read(fcgi_request *req, char *str, int len)
+{
+	int ret;
+
+	if (!fcgi_io_enter(req)) {
+		req->keep = 0;
+		return -1;
+	}
+	ret = fcgi_read_body(req, str, len);
+	fcgi_io_leave(req);
+	return ret;
+}
+
+static int fcgi_read_body(fcgi_request *req, char *str, int len)
 {
 	int ret, n, rest;
 	fcgi_header hdr;
@@ -1359,9 +1414,18 @@ void fcgi_close(fcgi_request *req, int force, int destroy)
 			char buf[8];
 
 			shutdown(req->fd, SHUT_WR);
-			/* read any remaining data, it may be omitted; a client that keeps
-			 * its end open must not hold up the other coroutines */
-			while (recv(req->fd, buf, sizeof(buf), fcgi_waits_in_reactor() ? MSG_DONTWAIT : 0) > 0) {}
+			/* read any remaining data, it may be omitted */
+			while (1) {
+				ssize_t ret = recv(req->fd, buf, sizeof(buf), MSG_DONTWAIT);
+
+				if (ret > 0 || (ret < 0 && errno == EINTR)) {
+					continue;
+				}
+				if (ret < 0 && FCGI_WOULD_BLOCK(errno) && fcgi_wait_for(req, POLLIN)) {
+					continue;
+				}
+				break;
+			}
 		}
 		close(req->fd);
 #endif
@@ -1507,7 +1571,11 @@ int fcgi_accept_request(fcgi_request *req)
 						if (req->fd >= 0 || in_shutdown || !FCGI_WOULD_BLOCK(errno)) {
 							break;
 						}
-						php_pollfd_for_ms(req->listen_socket, POLLIN, req->idle ? FCGI_IDLE_INTERVAL : 1000);
+						if (php_pollfd_for_ms(req->listen_socket, POLLIN, req->idle ? FCGI_IDLE_INTERVAL : 1000) < 0
+								&& errno != EINTR) {
+							/* e.g. the coroutine that waits is cancelled */
+							return -1;
+						}
 						if (req->idle && !req->idle()) {
 							req->idle_accepting = true;
 							return -1;
@@ -1547,20 +1615,18 @@ int fcgi_accept_request(fcgi_request *req)
 #else
 				if (req->fd >= 0) {
 					int ret;
-					/* BSDs pass O_NONBLOCK of the listening socket on; the reads
-					 * and writes of a request expect a blocking socket */
-					int flags = fcntl(req->fd, F_GETFL);
-
-					if (flags >= 0 && (flags & O_NONBLOCK)) {
-						fcntl(req->fd, F_SETFL, flags & ~O_NONBLOCK);
-					}
 
 					do {
 						errno = 0;
 						ret = php_pollfd_for_ms(req->fd, POLLIN, 5000);
 					} while (ret < 0 && errno == EINTR);
-					if (ret & POLLIN) {
+					if (ret > 0 && (ret & POLLIN)) {
 						break;
+					}
+					if (ret < 0 && errno != EINTR) {
+						/* e.g. the coroutine that waits is cancelled */
+						fcgi_close(req, 1, 0);
+						return -1;
 					}
 					fcgi_close(req, 1, 0);
 				}
@@ -1615,7 +1681,22 @@ static inline void close_packet(fcgi_request *req)
 	}
 }
 
+static int fcgi_flush_out(fcgi_request *req, int end);
+
 int fcgi_flush(fcgi_request *req, int end)
+{
+	int ret;
+
+	if (!fcgi_io_enter(req)) {
+		req->keep = 0;
+		return 0;
+	}
+	ret = fcgi_flush_out(req, end);
+	fcgi_io_leave(req);
+	return ret;
+}
+
+static int fcgi_flush_out(fcgi_request *req, int end)
 {
 	int len;
 
@@ -1645,7 +1726,25 @@ int fcgi_flush(fcgi_request *req, int end)
 	return 1;
 }
 
+static int fcgi_write_out(fcgi_request *req, fcgi_request_type type, const char *str, int len);
+
 int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int len)
+{
+	int ret;
+
+	if (len <= 0) {
+		return 0;
+	}
+	if (!fcgi_io_enter(req)) {
+		req->keep = 0;
+		return -1;
+	}
+	ret = fcgi_write_out(req, type, str, len);
+	fcgi_io_leave(req);
+	return ret;
+}
+
+static int fcgi_write_out(fcgi_request *req, fcgi_request_type type, const char *str, int len)
 {
 	int limit, rest;
 
@@ -1664,7 +1763,7 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 
 		if (!req->out_hdr) {
 			if (limit < sizeof(fcgi_header)) {
-				if (!fcgi_flush(req, 0)) {
+				if (!fcgi_flush_out(req, 0)) {
 					return -1;
 				}
 			}
@@ -1680,7 +1779,7 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 			req->out_pos += limit;
 			rest -= limit;
 			str += limit;
-			if (!fcgi_flush(req, 0)) {
+			if (!fcgi_flush_out(req, 0)) {
 				return -1;
 			}
 		}
@@ -1705,7 +1804,7 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 			}
 			req->out_pos = zend_mempcpy(req->out_pos, str, limit);
 		}
-		if (!fcgi_flush(req, 0)) {
+		if (!fcgi_flush_out(req, 0)) {
 			return -1;
 		}
 		if (len > limit) {
@@ -1721,7 +1820,7 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 			open_packet(req, type);
 			fcgi_make_header(req->out_hdr, type, req->id, 0xfff8);
 			req->out_hdr = NULL;
-			if (!fcgi_flush(req, 0)) {
+			if (!fcgi_flush_out(req, 0)) {
 				return -1;
 			}
 			if (safe_write(req, str + pos, 0xfff8) != 0xfff8) {
@@ -1737,7 +1836,7 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 		open_packet(req, type);
 		fcgi_make_header(req->out_hdr, type, req->id, (len - pos) - rest);
 		req->out_hdr = NULL;
-		if (!fcgi_flush(req, 0)) {
+		if (!fcgi_flush_out(req, 0)) {
 			return -1;
 		}
 		if (safe_write(req, str + pos, (len - pos) - rest) != (len - pos) - rest) {
@@ -1767,10 +1866,21 @@ int fcgi_finish_request(fcgi_request *req, int force_close)
 	int ret = 1;
 
 	if (req->fd >= 0) {
-		ret = fcgi_end(req);
+		/* another coroutine of the request may be in the middle of a record */
+		if (!fcgi_io_enter(req)) {
+			force_close = 1;
+		} else {
+			ret = fcgi_end(req);
+			fcgi_io_leave(req);
+		}
 		fcgi_close(req, force_close, 1);
 	}
 	return ret;
+}
+
+void fcgi_request_set_async(fcgi_request *req, bool async)
+{
+	req->async = async;
 }
 
 int fcgi_has_env(fcgi_request *req)

@@ -102,6 +102,10 @@ void fcgi_request_set_keep(fcgi_request *req, int new_value);
 /* While set, fcgi_accept_request() calls "idle" now and then while it waits and
  * returns -1 once that returns false. */
 void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
+/* A worker script whose coroutines share the process: once it runs the async
+ * scheduler, waits for the client suspend only the coroutine that waits, and
+ * coroutines of the request take turns on its connection. */
+void fcgi_request_set_async(fcgi_request *req, bool async);
 /* Waits up to "timeout" milliseconds for the next request to arrive */
 bool fcgi_request_wait(fcgi_request *req, int timeout);
 

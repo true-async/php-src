@@ -863,7 +863,7 @@ class Tester
         try {
             $this->response = $this->createResponse(
                 $this->getClient($address, $connKeepAlive, $socketKeepAlive)
-                    ->request_data($params, $stdin, $readLimit, $writeDelay)
+                    ->request_data($params, $stdin, $readLimit, writeDelayMs: $writeDelay)
             );
             if ($expectError) {
                 $this->error('Expected request error but the request was successful');

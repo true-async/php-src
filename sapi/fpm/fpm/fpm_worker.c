@@ -309,7 +309,8 @@ static bool fpm_worker_accept(bool (*idle)(void))
 
 	while (!fpm_worker.stop && !fpm_worker.restart) {
 		if (fcgi_accept_request(fpm_worker.request) < 0) {
-			if (!fpm_worker.restart) {
+			/* a cancelled wait is the script's business, not a reason to stop */
+			if (!fpm_worker.restart && !EG(exception)) {
 				fpm_worker_stop();
 			}
 			break;
@@ -340,13 +341,16 @@ static bool fpm_worker_accept(bool (*idle)(void))
 	return accepted;
 }
 
-/* The script is told to end. Coroutines it left running would keep the engine
- * request, and the child, alive: cancel them as Async\graceful_shutdown() does. */
-static void fpm_worker_end_coroutines(void)
+/* The main coroutine, the worker script itself, is over. Coroutines it left
+ * running would keep the engine request, and the child, alive: cancel them as
+ * Async\graceful_shutdown() does. */
+static bool fpm_worker_main_coroutine_switch(zend_coroutine_t *coroutine, bool is_enter, bool is_finishing)
 {
-	if (ZEND_ASYNC_IS_ACTIVE && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT) {
-		ZEND_ASYNC_SHUTDOWN();
+	if (!is_finishing) {
+		return true;
 	}
+	ZEND_ASYNC_SHUTDOWN();
+	return false;
 }
 
 /* {{{ Waits for the next request and passes control to the handler */
@@ -373,7 +377,6 @@ PHP_FUNCTION(php_worker_handle_request)
 	/* The script did not leave its loop when told to: end it, or the child would
 	 * spin here without ever accepting again. */
 	if (fpm_worker.stop_reported) {
-		fpm_worker_end_coroutines();
 		zend_throw_unwind_exit();
 		RETURN_THROWS();
 	}
@@ -394,8 +397,11 @@ PHP_FUNCTION(php_worker_handle_request)
 	fpm_worker.accepting = false;
 
 	if (!accepted) {
+		/* the wait was cancelled: the script decides what follows */
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
 		fpm_worker.stop_reported = true;
-		fpm_worker_end_coroutines();
 		RETURN_FALSE;
 	}
 
@@ -518,6 +524,7 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 {
 	fpm_worker.request = request;
 	fpm_worker.counter.max_requests = max_requests;
+	fcgi_request_set_async(request, true);
 
 	/* what a suspended request leaves behind is the state between two requests */
 	php_request_context_set_idle(fpm_worker_enter_idle, fpm_worker_leave_idle);
@@ -551,6 +558,7 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests)
 			break;
 		}
 
+		zend_async_add_main_coroutine_start_handler(fpm_worker_main_coroutine_switch);
 		zend_stream_init_filename(&file_handle, script);
 		EG(exit_status) = 0;
 		php_execute_script(&file_handle);
