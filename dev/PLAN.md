@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-13 · Active: S2
+Updated: 2026-12-13 · Active: S3
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -37,7 +37,7 @@ Base: 55366bb0cd0
       three requests answer 1, 2, 3, each with its own `$_GET` value and header
       tier: T2 · role: Critic
 
-## S2 — Concurrency on the ABI  [in progress]
+## S2 — Concurrency on the ABI  [done]
 
 Goal: one child serves several requests at once, each in its own coroutine and Scope.
 Done when: 10 requests of `sleep(1)` in one child with `worker.concurrency = 10`
@@ -51,7 +51,7 @@ Tests: interleaved
       a shared non-blocking socket); SIGQUIT does not end a script that runs
       coroutines but is not waiting in php_worker_handle_request() (S2.1 critic)
       tier: T2 · role: Critic
-- [ ] S2.2 Acceptor coroutine, one Scope per request, core state swapped when the Scope changes
+- [x] S2.2 (c1da8317474, d02eb4c4917) Acceptor coroutine, one Scope per request, core state swapped when the Scope changes
       done: 10 requests of `sleep(1)` with `worker.concurrency = 10` finish in about
       1 s; each echoes its own `$_GET['id']` and header after the sleep
       tier: T2 · role: Critic
