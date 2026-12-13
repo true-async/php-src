@@ -32,18 +32,19 @@ Base: 55366bb0cd0
       three requests answer 1, 2, 3, each with its own `$_GET` value and header
       tier: T2 · role: Critic
 
-## S2 — Concurrency on the ABI
+## S2 — Concurrency on the ABI  [in progress]
 
 Goal: one child serves several requests at once, each in its own coroutine and Scope.
 Done when: 10 requests of `sleep(1)` in one child with `worker.concurrency = 10`
 finish in about 1 s, and each gets its own response.
 Tests: interleaved
 
-- [ ] S2.1 The scheduler runs in the child; FastCGI reads and writes wait in the reactor
+- [x] S2.1 (76aaeab1e77) The scheduler runs in the child; FastCGI reads and writes wait in the reactor
       done: a coroutine the worker script spawns at boot keeps ticking while the
       child waits for and serves requests
-      known: the accept loop blocks in `accept()` with `SO_RCVTIMEO` and never
-      yields to the reactor (S1.2 critic, finding 4b)
+      known: every idle child of a worker pool wakes for each connection (poll on
+      a shared non-blocking socket); SIGQUIT does not end a script that runs
+      coroutines but is not waiting in php_worker_handle_request() (S2.1 critic)
       tier: T2 · role: Critic
 - [ ] S2.2 Acceptor coroutine, one Scope per request, core state swapped when the Scope changes
       done: 10 requests of `sleep(1)` with `worker.concurrency = 10` finish in about
