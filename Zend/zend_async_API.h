@@ -2231,6 +2231,11 @@ typedef struct {
 	 * avoids the realloc race a shared global vector would have when
 	 * worker threads register lazily from request-shutdown paths. */
 	zend_coroutine_switch_handlers_vector_t main_coroutine_start_handlers;
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+	/* The request scope of the coroutine that ran last, see
+	 * zend_async_request_switch_handler. Compared, never dereferenced. */
+	zend_async_scope_t *request_scope;
+#endif
 } zend_async_globals_t;
 
 BEGIN_EXTERN_C()
@@ -2271,6 +2276,54 @@ END_EXTERN_C()
 #define ZEND_ASYNC_REQUEST_SCOPE \
 	(ZEND_ASYNC_CURRENT_SCOPE ? ZEND_ASYNC_CURRENT_SCOPE->request_scope : NULL)
 #define ZEND_ASYNC_MAIN_SCOPE ZEND_ASYNC_G(main_scope)
+
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+/*
+ * A SAPI that serves several requests at once in one process keeps the state of
+ * each request in the engine globals while one of its coroutines runs. A request
+ * is a scope whose request_scope points to itself; the scopes and coroutines it
+ * creates inherit it.
+ *
+ * The scheduler calls the handler when the coroutine it starts or resumes has
+ * another request scope than the coroutine that ran before it: "from" is the
+ * request that ran, "to" the one about to run, NULL for a coroutine outside of
+ * any request. Only the change is reported, so coroutines of one request switch
+ * among themselves at no cost. "from" may be freed already: compare it, do not
+ * dereference it. The handler must not suspend or throw.
+ *
+ * Built in with --enable-async-request-switch only, so that the scheduler pays
+ * nothing for it otherwise.
+ */
+typedef void (*zend_async_request_switch_handler_t)(zend_async_scope_t *from, zend_async_scope_t *to);
+
+/* One per process, set by the SAPI before it starts the scheduler. */
+ZEND_API extern zend_async_request_switch_handler_t zend_async_request_switch_handler;
+
+ZEND_API void zend_async_request_switch(zend_async_scope_t *to);
+
+/* For the scheduler: "coroutine" is about to run. */
+static zend_always_inline void zend_async_request_scope_enter(const zend_coroutine_t *coroutine)
+{
+	zend_async_scope_t *to = coroutine->scope != NULL ? coroutine->scope->request_scope : NULL;
+
+	if (UNEXPECTED(to != ZEND_ASYNC_G(request_scope))) {
+		zend_async_request_switch(to);
+	}
+}
+
+/* For the SAPI: the request is over and its scope may be freed. A new scope
+ * allocated at the same address must count as another request. */
+static zend_always_inline void zend_async_request_scope_forget(const zend_async_scope_t *scope)
+{
+	if (ZEND_ASYNC_G(request_scope) == scope) {
+		ZEND_ASYNC_G(request_scope) = NULL;
+	}
+}
+
+# define ZEND_ASYNC_REQUEST_SCOPE_ENTER(coroutine) zend_async_request_scope_enter(coroutine)
+#else
+# define ZEND_ASYNC_REQUEST_SCOPE_ENTER(coroutine) ((void) 0)
+#endif
 #define ZEND_ASYNC_SCHEDULER ZEND_ASYNC_G(scheduler)
 #define ZEND_ASYNC_ACTING_COROUTINE ZEND_ASYNC_G(acting_coroutine)
 #define ZEND_ASYNC_ACT_AS_START(coroutine) ZEND_ASYNC_G(acting_coroutine) = (coroutine)

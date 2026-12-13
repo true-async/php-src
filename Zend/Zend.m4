@@ -214,6 +214,7 @@ AX_CHECK_COMPILE_FLAG([-fno-common],
 ZEND_CHECK_ALIGNMENT
 ZEND_CHECK_SIGNALS
 ZEND_CHECK_MAX_EXECUTION_TIMERS
+ZEND_CHECK_ASYNC_REQUEST_SWITCH
 ])
 
 dnl
@@ -484,6 +485,29 @@ AS_VAR_IF([ZEND_MAX_EXECUTION_TIMERS], [yes],
 
 AC_MSG_CHECKING([whether to enable Zend max execution timers])
 AC_MSG_RESULT([$ZEND_MAX_EXECUTION_TIMERS])
+])
+
+dnl
+dnl ZEND_CHECK_ASYNC_REQUEST_SWITCH
+dnl
+dnl Check whether the async scheduler reports a change of request, see
+dnl zend_async_request_switch_handler in Zend/zend_async_API.h.
+dnl
+AC_DEFUN([ZEND_CHECK_ASYNC_REQUEST_SWITCH], [dnl
+AC_ARG_ENABLE([async-request-switch],
+  [AS_HELP_STRING([--enable-async-request-switch],
+    [Let the async scheduler tell a SAPI when the coroutine it runs belongs to
+    another request than the one before; needed to serve several requests at
+    once in one process, e.g. the FPM worker.concurrency directive])],
+  [ZEND_ASYNC_REQUEST_SWITCH=$enableval],
+  [ZEND_ASYNC_REQUEST_SWITCH=no])
+
+AS_VAR_IF([ZEND_ASYNC_REQUEST_SWITCH], [yes],
+  [AC_DEFINE([ZEND_ASYNC_REQUEST_SWITCH], [1],
+    [Define to 1 if the async scheduler reports a change of request.])])
+
+AC_MSG_CHECKING([whether the async scheduler reports a change of request])
+AC_MSG_RESULT([$ZEND_ASYNC_REQUEST_SWITCH])
 ])
 
 dnl

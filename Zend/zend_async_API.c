@@ -345,6 +345,20 @@ static void internal_globals_dtor(zend_async_globals_t *globals)
 	}
 }
 
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+ZEND_API zend_async_request_switch_handler_t zend_async_request_switch_handler = NULL;
+
+ZEND_API void zend_async_request_switch(zend_async_scope_t *to)
+{
+	zend_async_scope_t *from = ZEND_ASYNC_G(request_scope);
+
+	ZEND_ASYNC_G(request_scope) = to;
+	if (zend_async_request_switch_handler != NULL) {
+		zend_async_request_switch_handler(from, to);
+	}
+}
+#endif
+
 void zend_async_globals_ctor(void)
 {
 #ifdef ZTS
