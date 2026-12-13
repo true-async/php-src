@@ -81,6 +81,8 @@ struct fpm_worker_pool_config_s {
 	char *access_format;
 	struct key_value_s *access_suppress_paths;
 	char *slowlog;
+	char *worker_script;
+	int worker_concurrency;
 	int request_slowlog_timeout;
 	int request_slowlog_trace_depth;
 	int request_terminate_timeout;

@@ -95,8 +95,15 @@ void fcgi_set_allowed_clients(char *ip);
 int fcgi_accept_request(fcgi_request *req);
 int fcgi_finish_request(fcgi_request *req, int force_close);
 const char *fcgi_get_last_client_ip(void);
+/* the address of the peer of this request, NULL for a UNIX socket */
+const char *fcgi_get_client_ip(fcgi_request *req);
 void fcgi_set_in_shutdown(int new_value);
 void fcgi_request_set_keep(fcgi_request *req, int new_value);
+/* While set, fcgi_accept_request() calls "idle" now and then while it waits and
+ * returns -1 once that returns false. */
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
+/* Waits up to "timeout" milliseconds for the next request to arrive */
+bool fcgi_request_wait(fcgi_request *req, int timeout);
 
 #ifndef HAVE_ATTRIBUTE_WEAK
 typedef void (*fcgi_logger)(int type, const char *fmt, ...) ZEND_ATTRIBUTE_FORMAT(printf, 2, 3);

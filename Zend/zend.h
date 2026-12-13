@@ -384,6 +384,23 @@ extern ZEND_ATTRIBUTE_NONNULL ZEND_API void (*zend_random_bytes_insecure)(
 extern ZEND_API zend_result (*zend_post_startup_cb)(void);
 extern ZEND_API void (*zend_post_shutdown_cb)(void);
 
+/* Set by opcache when it is loaded */
+extern ZEND_API bool (*zend_accel_restart_is_pending_cb)(void);
+extern ZEND_API bool (*zend_accel_request_is_uncached_cb)(void);
+
+/* Whether opcache's shared memory is waiting to be restarted */
+static inline bool zend_accel_restart_is_pending(void)
+{
+	return zend_accel_restart_is_pending_cb && zend_accel_restart_is_pending_cb();
+}
+
+/* Whether this request runs without the cache although it is available again */
+static inline bool zend_accel_request_is_uncached(void)
+{
+	return zend_accel_request_is_uncached_cb && zend_accel_request_is_uncached_cb();
+}
+
+/* Called by opcache when a restart is scheduled, with a zend_accel_restart_reason */
 extern ZEND_API void (*zend_accel_schedule_restart_hook)(int reason);
 
 ZEND_API ZEND_COLD void zend_error(int type, const char *format, ...) ZEND_ATTRIBUTE_FORMAT(printf, 2, 3);

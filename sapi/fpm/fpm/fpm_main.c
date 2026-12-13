@@ -83,6 +83,7 @@ int __riscosify_control = __RISCOSIFY_STRICT_UNIX_SPECS;
 #include "fpm_status.h"
 #include "fpm_signals.h"
 #include "fpm_stdio.h"
+#include "fpm_worker.h"
 #include "fpm_conf.h"
 #include "fpm_php.h"
 #include "fpm_log.h"
@@ -263,6 +264,11 @@ static size_t sapi_cgibin_ub_write(const char *str, size_t str_length) /* {{{ */
 	uint32_t remaining = str_length;
 	size_t ret;
 
+	if (UNEXPECTED(fpm_worker_idle)) {
+		zend_quiet_write(STDERR_FILENO, str, str_length);
+		return str_length;
+	}
+
 	while (remaining > 0) {
 		ret = sapi_cgibin_single_write(ptr, remaining);
 		if (!ret) {
@@ -282,7 +288,7 @@ static void sapi_cgibin_flush(void *server_context) /* {{{ */
 	/* fpm has started, let use fcgi instead of stdout */
 	if (fpm_is_running) {
 		fcgi_request *request = (fcgi_request*) server_context;
-		if (!parent && request) {
+		if (!parent && request && !fpm_worker_idle) {
 			sapi_send_headers();
 			if (!fcgi_flush(request, 0)) {
 				php_handle_aborted_connection();
@@ -528,14 +534,18 @@ static void cgi_php_import_environment_variables(zval *array_ptr)
 {
 	fcgi_request *request = NULL;
 
-	if (Z_TYPE(PG(http_globals)[TRACK_VARS_ENV]) == IS_ARRAY &&
+	/* In worker mode $_ENV outlives requests, so it cannot be used as a cache of
+	 * the current request's environment. */
+	if (!fpm_php_worker_script() &&
+		Z_TYPE(PG(http_globals)[TRACK_VARS_ENV]) == IS_ARRAY &&
 		Z_ARR_P(array_ptr) != Z_ARR(PG(http_globals)[TRACK_VARS_ENV]) &&
 		zend_hash_num_elements(Z_ARRVAL(PG(http_globals)[TRACK_VARS_ENV])) > 0
 	) {
 		zend_array_destroy(Z_ARR_P(array_ptr));
 		Z_ARR_P(array_ptr) = zend_array_dup(Z_ARR(PG(http_globals)[TRACK_VARS_ENV]));
 		return;
-	} else if (Z_TYPE(PG(http_globals)[TRACK_VARS_SERVER]) == IS_ARRAY &&
+	} else if (!fpm_php_worker_script() &&
+		Z_TYPE(PG(http_globals)[TRACK_VARS_SERVER]) == IS_ARRAY &&
 		Z_ARR_P(array_ptr) != Z_ARR(PG(http_globals)[TRACK_VARS_SERVER]) &&
 		zend_hash_num_elements(Z_ARRVAL(PG(http_globals)[TRACK_VARS_SERVER])) > 0
 	) {
@@ -561,6 +571,17 @@ static void sapi_cgi_register_variables(zval *track_vars_array) /* {{{ */
 	 */
 	php_import_environment_variables(track_vars_array);
 
+	if (UNEXPECTED(fpm_worker_idle)) {
+		/* A booting worker script has no request, but it is a script that is
+		 * being run and may check which one. */
+		const char *script = fpm_php_worker_script();
+
+		php_register_variable_safe("SCRIPT_FILENAME", script, strlen(script), track_vars_array);
+		php_register_variable_safe("PHP_SELF", script, strlen(script), track_vars_array);
+		php_register_variable_safe("FPM_WORKER", "1", 1, track_vars_array);
+		return;
+	}
+
 	if (CGIG(fix_pathinfo)) {
 		char *script_name = SG(request_info).request_uri;
 		unsigned int script_name_len = script_name ? strlen(script_name) : 0;
@@ -585,6 +606,9 @@ static void sapi_cgi_register_variables(zval *track_vars_array) /* {{{ */
 			php_register_variable_safe("PHP_SELF", php_self, php_self_len, track_vars_array);
 		}
 	}
+	if (fpm_php_worker_script()) {
+		php_register_variable_safe("FPM_WORKER", "1", 1, track_vars_array);
+	}
 }
 /* }}} */
 
@@ -602,7 +626,7 @@ static void sapi_cgi_log_fastcgi(int level, char *message, size_t len)
 	 * - we are currently dealing with a request
 	 * - the message is not empty
 	 */
-	if (CGIG(fcgi_logging) && request && message && len > 0) {
+	if (CGIG(fcgi_logging) && request && !fpm_worker_idle && message && len > 0) {
 		if (CGIG(fcgi_logging_request_started)) {
 			fcgi_write(request, FCGI_STDERR, "; ", 2);
 		} else {
@@ -1366,6 +1390,33 @@ static void init_request_info(void)
 }
 /* }}} */
 
+void fpm_main_init_request_info(fcgi_request *request)
+{
+	SG(server_context) = (void *) request;
+	CGIG(fcgi_logging_request_started) = false;
+	request_body_fd = -1;
+	init_request_info();
+}
+
+void fpm_main_close_request_body(void)
+{
+	if (UNEXPECTED(request_body_fd >= 0)) {
+		close(request_body_fd);
+	}
+	request_body_fd = -2;
+}
+
+void fpm_main_apply_error_header(void)
+{
+	if (CGIG(error_header) && *CGIG(error_header) && !SG(headers_sent)) {
+		sapi_header_line ctr = {0};
+
+		ctr.line = CGIG(error_header);
+		ctr.line_len = strlen(CGIG(error_header));
+		sapi_header_op(SAPI_HEADER_REPLACE, &ctr);
+	}
+}
+
 static fcgi_request *fpm_init_request(int listen_fd) /* {{{ */ {
 	fcgi_request *req = fcgi_init_request(listen_fd,
 		fpm_request_accepting,
@@ -1802,7 +1853,11 @@ int main(int argc, char *argv[])
 	request = fpm_init_request(fcgi_fd);
 
 	zend_first_try {
-		while (EXPECTED(fcgi_accept_request(request) >= 0)) {
+		const char *worker_script = fpm_php_worker_script();
+
+		if (worker_script) {
+			fpm_worker_run(request, worker_script, max_requests);
+		} else while (EXPECTED(fcgi_accept_request(request) >= 0)) {
 			char *primary_script = NULL;
 			request_body_fd = -1;
 			SG(server_context) = (void *) request;

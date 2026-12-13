@@ -136,6 +136,8 @@ static ZEND_INI_MH((*orig_include_path_on_modify)) = NULL;
 static zend_result (*orig_post_startup_cb)(void);
 
 static zend_result accel_post_startup(void);
+static bool accel_restart_is_pending(void);
+static bool accel_request_is_uncached(void);
 static zend_result accel_finish_startup(void);
 
 #ifndef ZEND_WIN32
@@ -3658,6 +3660,8 @@ static int accel_startup(zend_extension *extension)
 
 	orig_post_startup_cb = zend_post_startup_cb;
 	zend_post_startup_cb = accel_post_startup;
+	zend_accel_restart_is_pending_cb = accel_restart_is_pending;
+	zend_accel_request_is_uncached_cb = accel_request_is_uncached;
 
 	/* Prevent unloading */
 	extension->handle = 0;
@@ -3996,6 +4000,17 @@ bool zend_accel_restart_can_run(void)
 #else
 	return true;
 #endif
+}
+
+static bool accel_request_is_uncached(void)
+{
+	return ZCG(enabled) && accel_startup_ok && !file_cache_only
+		&& !ZCG(accelerator_enabled) && ZCSG(accelerator_enabled);
+}
+
+static bool accel_restart_is_pending(void)
+{
+	return ZCG(enabled) && accel_startup_ok && !file_cache_only && ZCSG(restart_pending);
 }
 
 void zend_accel_schedule_restart(zend_accel_restart_reason reason)

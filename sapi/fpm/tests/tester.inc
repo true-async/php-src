@@ -923,7 +923,7 @@ class Tester
         try {
             $connections = array_map(
                 function ($requestData) use ($address, $connKeepAlive, $socketKeepAlive, $writeDelay) {
-                    $client = $this->getClient($address, $connKeepAlive, $socketKeepAlive);
+                    $client = $this->getClient($requestData['address'] ?? $address, $connKeepAlive, $socketKeepAlive);
                     $params = $this->getRequestParams(
                         $requestData['query'] ?? '',
                         $requestData['headers'] ?? [],

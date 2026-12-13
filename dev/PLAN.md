@@ -22,7 +22,7 @@ Done when: the script boots once, requests run in sequence, each sees its own
 Tests: interleaved
 Base: 55366bb0cd0
 
-- [ ] S1.1 The request state registry and the worker lifecycle API in `main/`
+- [x] S1.1 (d2049172ec5) The request state registry and the worker lifecycle API in `main/`
       done: `php_worker_*` and `php_request_context_*` build on the true-async base;
       the registry tests in `ext/zend_test/tests/request_*.phpt` pass; Zend/ and
       ext/standard suites show no failure the base does not have

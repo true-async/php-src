@@ -370,7 +370,7 @@ int fpm_log_write(char *log_format) /* {{{ */
 
 				case 'R': /* remote IP address */
 					if (!test) {
-						const char *tmp = fcgi_get_last_client_ip();
+						const char *tmp = fcgi_get_client_ip((fcgi_request *) SG(server_context));
 						zlog_stream_cstr(stream, tmp ? tmp : "-");
 					}
 					break;

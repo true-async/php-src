@@ -143,6 +143,8 @@ static const struct ini_value_parser_s ini_fpm_pool_options[] = {
 	{ "access.log",                &fpm_conf_set_string,      WPO(access_log) },
 	{ "access.format",             &fpm_conf_set_string,      WPO(access_format) },
 	{ "slowlog",                   &fpm_conf_set_string,      WPO(slowlog) },
+	{ "worker.script",             &fpm_conf_set_string,      WPO(worker_script) },
+	{ "worker.concurrency",        &fpm_conf_set_integer,     WPO(worker_concurrency) },
 	{ "request_slowlog_timeout",   &fpm_conf_set_time,        WPO(request_slowlog_timeout) },
 	{ "request_slowlog_trace_depth", &fpm_conf_set_integer,     WPO(request_slowlog_trace_depth) },
 	{ "request_terminate_timeout", &fpm_conf_set_time,        WPO(request_terminate_timeout) },
@@ -674,6 +676,7 @@ int fpm_worker_pool_config_free(struct fpm_worker_pool_config_s *wpc) /* {{{ */
 	free(wpc->ping_response);
 	free(wpc->access_log);
 	free(wpc->access_format);
+	free(wpc->worker_script);
 	free(wpc->slowlog);
 	free(wpc->chroot);
 	free(wpc->chdir);
@@ -1191,6 +1194,33 @@ static int fpm_conf_process_all_pools(void)
 				wp->limit_extensions[nb_ext] = NULL;
 				free(security_limit_extensions);
 			}
+		}
+
+		/* worker.script */
+		if (wp->config->worker_script && *wp->config->worker_script) {
+			char *path;
+
+			if (!wp->config->chroot) {
+				fpm_evaluate_full_path(&wp->config->worker_script, wp, NULL, 0);
+			}
+
+			if (*wp->config->worker_script != '/') {
+				zlog(ZLOG_ERROR, "[pool %s] the worker.script path '%s' must start with a '/'", wp->config->name, wp->config->worker_script);
+				return -1;
+			}
+
+			spprintf(&path, 0, "%s%s", wp->config->chroot ? wp->config->chroot : "", wp->config->worker_script);
+			if (access(path, R_OK) != 0) {
+				zlog(ZLOG_SYSERROR, "[pool %s] unable to read worker.script '%s'", wp->config->name, path);
+				efree(path);
+				return -1;
+			}
+			efree(path);
+		}
+
+		if (wp->config->worker_concurrency > 1) {
+			zlog(ZLOG_ERROR, "[pool %s] worker.concurrency above 1 is not supported yet", wp->config->name);
+			return -1;
 		}
 
 		/* env[], php_value[], php_admin_values[] */
@@ -1786,6 +1816,8 @@ static void fpm_conf_dump(void)
 			zlog(ZLOG_NOTICE, "\taccess.suppress_path[] = %s", kv->value);
 		}
 		zlog(ZLOG_NOTICE, "\tslowlog = %s",                    STR2STR(wp->config->slowlog));
+		zlog(ZLOG_NOTICE, "\tworker.script = %s",              STR2STR(wp->config->worker_script));
+		zlog(ZLOG_NOTICE, "\tworker.concurrency = %d",         wp->config->worker_concurrency);
 		zlog(ZLOG_NOTICE, "\trequest_slowlog_timeout = %ds",   wp->config->request_slowlog_timeout);
 		zlog(ZLOG_NOTICE, "\trequest_slowlog_trace_depth = %d", wp->config->request_slowlog_trace_depth);
 		zlog(ZLOG_NOTICE, "\trequest_terminate_timeout = %ds", wp->config->request_terminate_timeout);

@@ -424,6 +424,32 @@ pm.max_spare_servers = 3
 ; Default Value: current directory or / when chroot
 ;chdir = /var/www
 
+; Run this pool in worker mode. Each child runs the script once and keeps it
+; running: the script boots the application and then calls php_worker_handle_request()
+; in a loop, so booting happens once per child instead of once per request. A
+; child still handles one request at a time, and every request of the pool is
+; passed to the script.
+;
+;   <?php
+;   $app = boot();
+;   while (php_worker_handle_request(function () use ($app) { $app->handle(); })) {}
+;
+; Superglobals, headers, output buffers, sessions, shutdown functions, request
+; bodies and ini_set() changes made by a request are reset between requests.
+; Objects, static variables, globals and open connections are kept, so the
+; application has to be written for that. Reload FPM to pick up changed code, and consider setting
+; pm.max_requests to bound memory leaks.
+; Note: the script boots before the first request, so it sees env[] variables
+;       but not the parameters sent by the web server.
+; Note: relative paths are resolved against the pool prefix.
+; Default Value: not set
+;worker.script = /var/www/app/worker-app.php
+
+; Async worker mode: how many requests one child runs at once. Not supported
+; yet: a value above 1 is refused. Needs worker.script.
+; Default Value: 1 (one request at a time).
+;worker.concurrency = 1
+
 ; Redirect worker stdout and stderr into main error log. If not set, stdout and
 ; stderr will be redirected to /dev/null according to FastCGI specs.
 ; Note: on highloaded environment, this can cause some delay in the page

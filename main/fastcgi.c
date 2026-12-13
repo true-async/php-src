@@ -192,6 +192,13 @@ struct _fcgi_req_hook {
 	void(*on_close)(void);
 };
 
+typedef union _sa_t {
+	struct sockaddr     sa;
+	struct sockaddr_un  sa_unix;
+	struct sockaddr_in  sa_inet;
+	struct sockaddr_in6 sa_inet6;
+} sa_t;
+
 struct _fcgi_request {
 	int            listen_socket;
 	int            tcp;
@@ -202,6 +209,10 @@ struct _fcgi_request {
 	int            nodelay;
 #endif
 	int            ended;
+	/* the peer, for the access log: client_sa is that of the last connection accepted */
+	sa_t           peer;
+	/* a write to the client failed or timed out: it is not tried again */
+	int            write_failed;
 	int            in_len;
 	int            in_pad;
 
@@ -213,6 +224,10 @@ struct _fcgi_request {
 
 	fcgi_req_hook  hook;
 
+	bool           (*idle)(void);
+	/* the idle hook gave up while waiting for a connection */
+	bool           idle_accepting;
+
 	int            has_env;
 	fcgi_hash      env;
 };
@@ -222,12 +237,13 @@ struct _fcgi_request {
 static fcgi_logger fcgi_log;
 #endif
 
-typedef union _sa_t {
-	struct sockaddr     sa;
-	struct sockaddr_un  sa_unix;
-	struct sockaddr_in  sa_inet;
-	struct sockaddr_in6 sa_inet6;
-} sa_t;
+#define FCGI_IDLE_INTERVAL 500
+
+#if EAGAIN == EWOULDBLOCK
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN)
+#else
+# define FCGI_ACCEPT_TIMED_OUT(error) ((error) == EAGAIN || (error) == EWOULDBLOCK)
+#endif
 
 static HashTable fcgi_mgmt_vars;
 
@@ -901,6 +917,10 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 	int    ret;
 	size_t n = 0;
 
+	if (req->write_failed) {
+		return -1;
+	}
+
 	do {
 #ifdef _WIN32
 		size_t tmp;
@@ -927,6 +947,7 @@ static inline ssize_t safe_write(fcgi_request *req, const void *buf, size_t coun
 		if (ret > 0) {
 			n += ret;
 		} else if (ret <= 0 && errno != 0 && errno != EINTR) {
+			req->write_failed = 1;
 			return ret;
 		}
 	} while (n != count);
@@ -1034,6 +1055,7 @@ static int fcgi_read_request(fcgi_request *req)
 
 	req->keep = 0;
 	req->ended = 0;
+	req->write_failed = 0;
 	req->in_len = 0;
 	req->out_hdr = NULL;
 	req->out_pos = req->out_buf;
@@ -1343,6 +1365,32 @@ static int fcgi_is_allowed(void) {
 	return 0;
 }
 
+void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
+{
+	req->idle = idle;
+#ifndef _WIN32
+	if (idle) {
+		/* Linux applies this to accept(). Elsewhere accept() keeps blocking and
+		 * the hook is only called on kept connections. */
+		struct timeval timeout = {0, FCGI_IDLE_INTERVAL * 1000};
+
+		setsockopt(req->listen_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	}
+#endif
+}
+
+bool fcgi_request_wait(fcgi_request *req, int timeout)
+{
+#ifdef _WIN32
+	return true;
+#else
+	int ret = php_pollfd_for_ms(req->fd >= 0 ? req->fd : req->listen_socket, POLLIN, timeout);
+
+	/* errors are left to accept() and read() to report */
+	return ret != 0 && !(ret < 0 && errno == EINTR);
+#endif
+}
+
 int fcgi_accept_request(fcgi_request *req)
 {
 #ifdef _WIN32
@@ -1357,7 +1405,12 @@ int fcgi_accept_request(fcgi_request *req)
 					return -1;
 				}
 
-				req->hook.on_accept();
+				if (req->idle_accepting) {
+					/* the process is already accounted as accepting */
+					req->idle_accepting = false;
+				} else {
+					req->hook.on_accept();
+				}
 #ifdef _WIN32
 				if (!req->tcp) {
 					pipe = (HANDLE)_get_osfhandle(req->listen_socket);
@@ -1388,11 +1441,27 @@ int fcgi_accept_request(fcgi_request *req)
 					sa_t sa;
 					socklen_t len = sizeof(sa);
 
-					FCGI_LOCK(req->listen_socket);
-					req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
-					FCGI_UNLOCK(req->listen_socket);
+					while (1) {
+						FCGI_LOCK(req->listen_socket);
+						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
+						FCGI_UNLOCK(req->listen_socket);
+
+						/* only happens once fcgi_request_set_idle_hook() put a
+						 * timeout on the socket, which a reload passes on */
+						if (req->fd >= 0 || in_shutdown || !FCGI_ACCEPT_TIMED_OUT(errno)) {
+							break;
+						}
+						if (req->idle && !req->idle()) {
+							req->idle_accepting = true;
+							return -1;
+						}
+						if (!req->idle) {
+							php_pollfd_for_ms(req->listen_socket, POLLIN, 1000);
+						}
+					}
 
 					client_sa = sa;
+					req->peer = sa;
 					if (req->fd >= 0 && !fcgi_is_allowed()) {
 						fcgi_log(FCGI_ERROR, "Connection disallowed: IP address '%s' has been dropped.", fcgi_get_last_client_ip());
 						closesocket(req->fd);
@@ -1424,6 +1493,12 @@ int fcgi_accept_request(fcgi_request *req)
 #else
 				if (req->fd >= 0) {
 					int ret;
+					/* An accepted socket inherits the receive timeout the idle
+					 * hook puts on the listening socket, which a reload passes
+					 * on. A slow request body must not run into it. */
+					struct timeval no_timeout = {0, 0};
+
+					setsockopt(req->fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
 
 					do {
 						errno = 0;
@@ -1439,6 +1514,14 @@ int fcgi_accept_request(fcgi_request *req)
 		} else if (in_shutdown) {
 			return -1;
 		}
+#ifndef _WIN32
+		/* a kept connection can stay silent for a long time */
+		while (req->idle && !fcgi_request_wait(req, FCGI_IDLE_INTERVAL)) {
+			if (in_shutdown || !req->idle()) {
+				return -1;
+			}
+		}
+#endif
 		req->hook.on_read();
 		int read_result = fcgi_read_request(req);
 		if (read_result == 1) {
@@ -1457,6 +1540,7 @@ int fcgi_accept_request(fcgi_request *req)
 		}
 	}
 }
+
 
 static inline fcgi_header* open_packet(fcgi_request *req, fcgi_request_type type)
 {
@@ -1709,27 +1793,37 @@ void fcgi_free_mgmt_var_cb(zval *zv)
 	pefree(Z_STR_P(zv), 1);
 }
 
-const char *fcgi_get_last_client_ip(void)
+static const char *fcgi_sa_to_ip(const sa_t *client_sa)
 {
 	static char str[INET6_ADDRSTRLEN];
 
 	/* Ipv4 */
-	if (client_sa.sa.sa_family == AF_INET) {
-		return inet_ntop(client_sa.sa.sa_family, &client_sa.sa_inet.sin_addr, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET) {
+		return inet_ntop(client_sa->sa.sa_family, &client_sa->sa_inet.sin_addr, str, INET6_ADDRSTRLEN);
 	}
 #ifdef HAVE_IPV6
 #ifdef IN6_IS_ADDR_V4MAPPED
 	/* Ipv4-Mapped-Ipv6 */
-	if (client_sa.sa.sa_family == AF_INET6
-		&& IN6_IS_ADDR_V4MAPPED(&client_sa.sa_inet6.sin6_addr)) {
-		return inet_ntop(AF_INET, ((char *)&client_sa.sa_inet6.sin6_addr)+12, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET6
+		&& IN6_IS_ADDR_V4MAPPED(&client_sa->sa_inet6.sin6_addr)) {
+		return inet_ntop(AF_INET, ((char *)&client_sa->sa_inet6.sin6_addr)+12, str, INET6_ADDRSTRLEN);
 	}
 #endif
 	/* Ipv6 */
-	if (client_sa.sa.sa_family == AF_INET6) {
-		return inet_ntop(client_sa.sa.sa_family, &client_sa.sa_inet6.sin6_addr, str, INET6_ADDRSTRLEN);
+	if (client_sa->sa.sa_family == AF_INET6) {
+		return inet_ntop(client_sa->sa.sa_family, &client_sa->sa_inet6.sin6_addr, str, INET6_ADDRSTRLEN);
 	}
 #endif
 	/* Unix socket */
 	return NULL;
+}
+
+const char *fcgi_get_last_client_ip(void)
+{
+	return fcgi_sa_to_ip(&client_sa);
+}
+
+const char *fcgi_get_client_ip(fcgi_request *req)
+{
+	return req ? fcgi_sa_to_ip(&req->peer) : NULL;
 }
