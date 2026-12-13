@@ -19,6 +19,7 @@
 
 #include "php.h"
 #include "zend.h"
+#include "php_request_context.h"
 
 #define PHP_MBREGEX_MAXCACHE 50
 
@@ -38,6 +39,7 @@ int php_mb_regex_set_mbctype(const char *enc);
 int php_mb_regex_set_default_mbctype(const char *encname);
 const char *php_mb_regex_get_mbctype(void);
 const char *php_mb_regex_get_default_mbctype(void);
+void php_mb_regex_request_reset(php_request_reset_phase phase, bool others_running);
 
 #endif /* HAVE_MBREGEX */
 

@@ -17,6 +17,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "php_gmp.h"
 #include "php_gmp_int.h"
 #include "ext/standard/info.h"
@@ -589,9 +590,62 @@ static ZEND_GSHUTDOWN_FUNCTION(gmp)
 	mpz_clear(gmp_globals->zpp_arg[2]);
 }
 
+/* See php_request_state_reset(): the random state must not carry over, its
+ * sequence would be predictable by the previous request */
+static void php_gmp_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END && GMPG(rand_initialized)) {
+		gmp_randclear(GMPG(rand_state));
+		GMPG(rand_initialized) = 0;
+	}
+}
+
+/* See php_request_state_ops: the random state of a request is its own while it
+ * waits, a request that has not used it starts with none. */
+typedef struct {
+	bool rand_initialized;
+	gmp_randstate_t rand_state;
+} php_gmp_request_state;
+
+static void php_gmp_state_suspend(void *state)
+{
+	php_gmp_request_state *saved = state;
+
+	saved->rand_initialized = GMPG(rand_initialized);
+	if (saved->rand_initialized) {
+		memcpy(saved->rand_state, GMPG(rand_state), sizeof(gmp_randstate_t));
+	}
+	GMPG(rand_initialized) = 0;
+}
+
+static void php_gmp_state_resume(const void *state)
+{
+	const php_gmp_request_state *saved = state;
+
+	if (GMPG(rand_initialized)) {
+		gmp_randclear(GMPG(rand_state));
+	}
+	GMPG(rand_initialized) = saved->rand_initialized;
+	if (saved->rand_initialized) {
+		memcpy(GMPG(rand_state), saved->rand_state, sizeof(gmp_randstate_t));
+	}
+}
+
+static const php_request_state_ops php_gmp_state_ops = {
+	.name = "gmp",
+	/* scope: the random state is seeded and advanced by a flow, like the random entry */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the random state of gmp_random_bits(), gmp_random_range() and gmp_random_seed()",
+	.size = sizeof(php_gmp_request_state),
+	.suspend = php_gmp_state_suspend,
+	.resume = php_gmp_state_resume,
+	.reset = php_gmp_request_reset,
+};
+
 /* {{{ ZEND_MINIT_FUNCTION */
 ZEND_MINIT_FUNCTION(gmp)
 {
+	php_request_state_register(&php_gmp_state_ops);
 	gmp_ce = register_class_GMP();
 	gmp_ce->create_object = gmp_create_object;
 	gmp_ce->default_object_handlers = &gmp_object_handlers;

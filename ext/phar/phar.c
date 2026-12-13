@@ -24,6 +24,7 @@
 #include "ext/standard/php_var.h"
 #include "ext/standard/php_string.h" /* For php_stristr() */
 #include "ext/standard/info.h"
+#include "php_request_context.h"
 #include "zend_smart_str.h"
 
 static void destroy_phar_data(zval *zv);
@@ -3352,9 +3353,36 @@ PHP_GSHUTDOWN_FUNCTION(phar) /* {{{ */
 }
 /* }}} */
 
+/* A worker does not run RSHUTDOWN for each request: the archives a request
+ * opened, the aliases it registered, the interception of the file functions,
+ * the front controller's working directory and $_SERVER rewriting would all stay
+ * for the next one, and an archive changed on disk would be served stale. The
+ * state is shared by the requests in flight (an archive is one object for the
+ * process), so it is dropped when the last one ends, as RSHUTDOWN does; the next
+ * use starts it again (phar_request_initialize()). An archive that a script holds
+ * in an object stays valid: it is released with the object. */
+PHP_RSHUTDOWN_FUNCTION(phar);
+
+static void phar_request_state_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END && !others_running) {
+		PHP_RSHUTDOWN(phar)(0, 0);
+	}
+}
+
+static const php_request_state_ops phar_state_ops = {
+	.name = "phar",
+	/* scope: the archives and aliases are opened by one flow and visible to all of the request */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the archives opened with phar:// or Phar, their aliases, Phar::interceptFileFuncs(), Phar::mungServer(), dropped when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = phar_request_state_reset,
+};
+
 PHP_MINIT_FUNCTION(phar) /* {{{ */
 {
 	REGISTER_INI_ENTRIES();
+	php_request_state_register(&phar_state_ops);
 
 	phar_orig_compile_file = zend_compile_file;
 	zend_compile_file = phar_compile_file;

@@ -1734,6 +1734,8 @@ PHP_ADD_SOURCES([main], m4_normalize([
     php_glob.c
     php_odbc_utils.c
     php_open_temporary_file.c
+    php_request_context.c
+    php_worker.c
     php_scandir.c
     php_syslog.c
     php_ticks.c

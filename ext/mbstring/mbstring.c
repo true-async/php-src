@@ -20,6 +20,7 @@
 
 #include "libmbfl/config.h"
 #include "php.h"
+#include "php_main.h"
 #include "php_ini.h"
 #include "php_variables.h"
 #include "mbstring.h"
@@ -1054,6 +1055,152 @@ static PHP_GSHUTDOWN_FUNCTION(mbstring)
 static void init_check_utf8(void);
 #endif
 
+/* What the script configured before its first request, see php_request_state_reset() */
+ZEND_TLS const mbfl_encoding *php_mb_boot_internal_encoding, *php_mb_boot_http_output_encoding;
+ZEND_TLS int php_mb_boot_illegal_mode;
+ZEND_TLS uint32_t php_mb_boot_illegal_substchar;
+ZEND_TLS bool php_mb_boot_saved = false;
+
+/* See php_request_state_reset(). What the script configured before its first request
+ * is kept, what a request changes is undone. */
+static void php_mb_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		php_mb_boot_internal_encoding = MBSTRG(current_internal_encoding);
+		php_mb_boot_http_output_encoding = MBSTRG(current_http_output_encoding);
+		php_mb_boot_illegal_mode = MBSTRG(current_filter_illegal_mode);
+		php_mb_boot_illegal_substchar = MBSTRG(current_filter_illegal_substchar);
+		php_mb_boot_saved = true;
+	} else if (php_mb_boot_saved) {
+		php_mb_boot_saved = false;
+		MBSTRG(current_internal_encoding) = php_mb_boot_internal_encoding;
+		MBSTRG(current_http_output_encoding) = php_mb_boot_http_output_encoding;
+		MBSTRG(current_filter_illegal_mode) = php_mb_boot_illegal_mode;
+		MBSTRG(current_filter_illegal_substchar) = php_mb_boot_illegal_substchar;
+	}
+	MBSTRG(illegalchars) = 0;
+}
+
+/* See php_request_state_ops: encodings, the substitute character, the detect
+ * order and what the request found out about its input belong to it while it
+ * waits. A new request starts from what the script configured. */
+typedef struct {
+	const mbfl_encoding *current_internal_encoding, *current_http_output_encoding;
+	int illegal_mode;
+	uint32_t illegal_substchar;
+	size_t illegalchars;
+	const mbfl_encoding **detect_order_list;
+	size_t detect_order_list_size;
+	const mbfl_encoding *http_input_identify, *http_input_identify_post, *http_input_identify_get,
+		*http_input_identify_cookie, *http_input_identify_string;
+	zend_string *last_used_encoding_name;
+	const mbfl_encoding *last_used_encoding;
+	bool internal_encoding_set, http_output_set, http_input_set;
+	bool outconv_enabled;
+	unsigned int outconv_state;
+} php_mb_request_state;
+
+static void php_mb_state_suspend(void *state)
+{
+	php_mb_request_state *saved = state;
+
+	saved->current_internal_encoding = MBSTRG(current_internal_encoding);
+	saved->current_http_output_encoding = MBSTRG(current_http_output_encoding);
+	saved->illegal_mode = MBSTRG(current_filter_illegal_mode);
+	saved->illegal_substchar = MBSTRG(current_filter_illegal_substchar);
+	saved->illegalchars = MBSTRG(illegalchars);
+	saved->detect_order_list = MBSTRG(current_detect_order_list);
+	saved->detect_order_list_size = MBSTRG(current_detect_order_list_size);
+	saved->http_input_identify = MBSTRG(http_input_identify);
+	saved->http_input_identify_post = MBSTRG(http_input_identify_post);
+	saved->http_input_identify_get = MBSTRG(http_input_identify_get);
+	saved->http_input_identify_cookie = MBSTRG(http_input_identify_cookie);
+	saved->http_input_identify_string = MBSTRG(http_input_identify_string);
+	saved->last_used_encoding_name = MBSTRG(last_used_encoding_name);
+	saved->last_used_encoding = MBSTRG(last_used_encoding);
+	saved->internal_encoding_set = MBSTRG(internal_encoding_set);
+	saved->http_output_set = MBSTRG(http_output_set);
+	saved->http_input_set = MBSTRG(http_input_set);
+	saved->outconv_enabled = MBSTRG(outconv_enabled);
+	saved->outconv_state = MBSTRG(outconv_state);
+
+	if (php_mb_boot_saved) {
+		MBSTRG(current_internal_encoding) = php_mb_boot_internal_encoding;
+		MBSTRG(current_http_output_encoding) = php_mb_boot_http_output_encoding;
+		MBSTRG(current_filter_illegal_mode) = php_mb_boot_illegal_mode;
+		MBSTRG(current_filter_illegal_substchar) = php_mb_boot_illegal_substchar;
+	}
+	MBSTRG(illegalchars) = 0;
+	MBSTRG(current_detect_order_list) = NULL;
+	MBSTRG(current_detect_order_list_size) = 0;
+	php_mb_populate_current_detect_order_list();
+	MBSTRG(http_input_identify) = MBSTRG(http_input_identify_post) = MBSTRG(http_input_identify_get) = NULL;
+	MBSTRG(http_input_identify_cookie) = MBSTRG(http_input_identify_string) = NULL;
+	MBSTRG(last_used_encoding_name) = NULL;
+	MBSTRG(last_used_encoding) = NULL;
+	MBSTRG(internal_encoding_set) = MBSTRG(http_output_set) = MBSTRG(http_input_set) = false;
+	MBSTRG(outconv_enabled) = false;
+	MBSTRG(outconv_state) = 0;
+}
+
+static void php_mb_state_resume(const void *state)
+{
+	const php_mb_request_state *saved = state;
+
+	MBSTRG(current_internal_encoding) = saved->current_internal_encoding;
+	MBSTRG(current_http_output_encoding) = saved->current_http_output_encoding;
+	MBSTRG(current_filter_illegal_mode) = saved->illegal_mode;
+	MBSTRG(current_filter_illegal_substchar) = saved->illegal_substchar;
+	MBSTRG(illegalchars) = saved->illegalchars;
+	if (MBSTRG(current_detect_order_list)) {
+		efree(ZEND_VOIDP(MBSTRG(current_detect_order_list)));
+	}
+	MBSTRG(current_detect_order_list) = saved->detect_order_list;
+	MBSTRG(current_detect_order_list_size) = saved->detect_order_list_size;
+	MBSTRG(http_input_identify) = saved->http_input_identify;
+	MBSTRG(http_input_identify_post) = saved->http_input_identify_post;
+	MBSTRG(http_input_identify_get) = saved->http_input_identify_get;
+	MBSTRG(http_input_identify_cookie) = saved->http_input_identify_cookie;
+	MBSTRG(http_input_identify_string) = saved->http_input_identify_string;
+	if (MBSTRG(last_used_encoding_name)) {
+		zend_string_release(MBSTRG(last_used_encoding_name));
+	}
+	MBSTRG(last_used_encoding_name) = saved->last_used_encoding_name;
+	MBSTRG(last_used_encoding) = saved->last_used_encoding;
+	MBSTRG(internal_encoding_set) = saved->internal_encoding_set;
+	MBSTRG(http_output_set) = saved->http_output_set;
+	MBSTRG(http_input_set) = saved->http_input_set;
+	MBSTRG(outconv_enabled) = saved->outconv_enabled;
+	MBSTRG(outconv_state) = saved->outconv_state;
+}
+
+static const php_request_state_ops php_mb_state_ops = {
+	.name = "mbstring",
+	/* scope: internal encoding, substitute character and detect order are ini-backed settings a flow makes */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "internal and output encoding, the substitute character, the detect order, mb_http_input()",
+	.size = sizeof(php_mb_request_state),
+	.suspend = php_mb_state_suspend,
+	.resume = php_mb_state_resume,
+	.reset = php_mb_request_reset,
+};
+
+#ifdef HAVE_MBREGEX
+/* The options of mb_ereg() and friends live in the regex globals, which the
+ * requests of a process share: they are not switched when a request waits. A
+ * worker does not run RSHUTDOWN(mb_regex), so the hook puts back the encoding,
+ * the options and the search state and drops the compiled patterns when the last
+ * request in flight ends. */
+static const php_request_state_ops php_mb_regex_state_ops = {
+	.name = "mbstring.regex",
+	/* scope: the options and search position of mb_ereg*() are the state of one flow, like a cursor */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the options and the search position of mb_ereg*() and mb_regex_set_options(), put back when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = php_mb_regex_request_reset,
+};
+#endif
+
 /* {{{ PHP_MINIT_FUNCTION(mbstring) */
 PHP_MINIT_FUNCTION(mbstring)
 {
@@ -1097,6 +1244,11 @@ ZEND_TSRMLS_CACHE_UPDATE();
 #ifdef ZEND_INTRIN_AVX2_FUNC_PTR
 	init_check_utf8();
 	init_convert_utf16();
+#endif
+
+	php_request_state_register(&php_mb_state_ops);
+#ifdef HAVE_MBREGEX
+	php_request_state_register(&php_mb_regex_state_ops);
 #endif
 
 	return SUCCESS;

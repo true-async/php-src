@@ -18,6 +18,8 @@ function skipFunction($function): bool {
         /* mess with output */
      || (is_string($function) && str_starts_with($function, 'ob_'))
      || $function === 'output_add_rewrite_var'
+        /* runs the end of a worker request, which closes the output buffers of this script */
+     || $function === 'zend_test_request_idle_pair'
      || $function === 'error_log'
      || $function === 'syslog'
         /* may spend a lot of time waiting for connection timeouts */

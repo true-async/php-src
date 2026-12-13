@@ -25,6 +25,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "zend_smart_str.h"
@@ -749,6 +750,64 @@ static void php_libpq_version(char *buf, size_t len)
 	}
 }
 
+/* Worker mode: what RINIT and RSHUTDOWN do for a request. */
+static void php_pgsql_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		return;
+	}
+
+	if (PGG(default_link)) {
+		zend_object_release(PGG(default_link));
+		PGG(default_link) = NULL;
+	}
+	zend_hash_clean(&PGG(field_oids));
+	zend_hash_clean(&PGG(table_oids));
+	/* a persistent connection must not carry an open transaction over, unless
+	 * another request that is still running may be using it */
+	if (!others_running) {
+		zend_hash_apply(&EG(persistent_list), (apply_func_t) _rollback_transactions);
+	}
+}
+
+typedef struct {
+	zend_object *default_link;
+	HashTable connections;
+} php_pgsql_request_state;
+
+static void php_pgsql_state_suspend(void *state)
+{
+	php_pgsql_request_state *saved = state;
+
+	saved->default_link = PGG(default_link);
+	saved->connections = PGG(connections);
+	PGG(default_link) = NULL;
+	zend_hash_init(&PGG(connections), 0, NULL, NULL, 1);
+}
+
+static void php_pgsql_state_resume(const void *state)
+{
+	const php_pgsql_request_state *saved = state;
+
+	if (PGG(default_link)) {
+		zend_object_release(PGG(default_link));
+	}
+	zend_hash_destroy(&PGG(connections));
+	PGG(default_link) = saved->default_link;
+	PGG(connections) = saved->connections;
+}
+
+static const php_request_state_ops php_pgsql_state_ops = {
+	.name = "pgsql",
+	/* scope: the default connection and the connections opened belong to the request and are shared by its flows */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the default connection and the connections the request opened; at its end open transactions of persistent connections are rolled back",
+	.size = sizeof(php_pgsql_request_state),
+	.suspend = php_pgsql_state_suspend,
+	.resume = php_pgsql_state_resume,
+	.reset = php_pgsql_request_reset,
+};
+
 PHP_MINIT_FUNCTION(pgsql)
 {
 	REGISTER_INI_ENTRIES();
@@ -792,6 +851,8 @@ PHP_MINIT_FUNCTION(pgsql)
 	php_libpq_version(pgsql_libpq_version, sizeof(pgsql_libpq_version));
 
 	register_pgsql_symbols(module_number);
+
+	php_request_state_register(&php_pgsql_state_ops);
 
 	return SUCCESS;
 }

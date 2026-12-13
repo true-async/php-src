@@ -105,6 +105,9 @@ static ssize_t php_stream_input_read(php_stream *stream, char *buf, size_t count
 
 static int php_stream_input_close(php_stream *stream, int close_handle) /* {{{ */
 {
+	php_stream_input_t *input = stream->abstract;
+
+	zend_list_delete(input->body->res);
 	efree(stream->abstract);
 	stream->abstract = NULL;
 
@@ -259,6 +262,8 @@ static php_stream * php_stream_url_wrap_php(php_stream_wrapper *wrapper, const c
 			input->body = php_stream_temp_create_ex(TEMP_STREAM_DEFAULT, SAPI_POST_BLOCK_SIZE, PG(upload_tmp_dir));
 			SG(request_info).request_body = input->body;
 		}
+		/* the handle may outlive the request in a worker script */
+		GC_ADDREF(input->body->res);
 
 		return php_stream_alloc(&php_stream_input_ops, input, 0, "rb");
 	}

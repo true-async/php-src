@@ -21,6 +21,7 @@
 
 
 #include "php_intl.h"
+#include "main/php_main.h"
 #include "intl_error.h"
 #include "collator/collator_class.h"
 #include "collator/collator.h"
@@ -172,9 +173,13 @@ static PHP_GINIT_FUNCTION(intl)
 }
 /* }}} */
 
+static const php_request_state_ops php_intl_state_ops;
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION( intl )
 {
+	php_request_state_register(&php_intl_state_ops);
+
 	/* For the default locale php.ini setting */
 	REGISTER_INI_ENTRIES();
 
@@ -272,6 +277,42 @@ PHP_RINIT_FUNCTION( intl )
 	return SUCCESS;
 }
 /* }}} */
+
+/* See php_request_state_reset(): the error and the global iterators are the request's own */
+static void php_intl_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END) {
+		PHP_RSHUTDOWN(intl)(0, 0);
+	}
+}
+
+/* See php_request_state_ops: intl_get_error_code() and friends are the request's
+ * own while it waits. (The default locale is an ini setting and travels with them.) */
+static void php_intl_state_suspend(void *state)
+{
+	intl_error *saved = state;
+
+	*saved = INTL_G(g_error);
+	memset(&INTL_G(g_error), 0, sizeof(INTL_G(g_error)));
+	intl_error_init(&INTL_G(g_error));
+}
+
+static void php_intl_state_resume(const void *state)
+{
+	intl_error_reset(NULL);
+	INTL_G(g_error) = *(const intl_error *) state;
+}
+
+static const php_request_state_ops php_intl_state_ops = {
+	.name = "intl",
+	/* scope: intl_get_error_code() is the error of the call a flow just made */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "intl_get_error_code() and intl_get_error_message(); the default locale is an ini setting and travels with core.ini",
+	.size = sizeof(intl_error),
+	.suspend = php_intl_state_suspend,
+	.resume = php_intl_state_resume,
+	.reset = php_intl_request_reset,
+};
 
 /* {{{ PHP_RSHUTDOWN_FUNCTION */
 PHP_RSHUTDOWN_FUNCTION( intl )

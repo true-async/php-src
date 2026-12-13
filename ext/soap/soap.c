@@ -18,6 +18,7 @@
 #include <config.h>
 #endif
 #include "php_soap.h"
+#include "main/php_main.h"
 #include "ext/session/php_session.h"
 #include "soap_arginfo.h"
 #include "zend_exceptions.h"
@@ -511,8 +512,90 @@ PHP_RINIT_FUNCTION(soap)
 	return SUCCESS;
 }
 
+/* See php_request_state_ops: what a SoapClient or SoapServer call sets in the
+ * globals for its duration, which another request must not see or replace
+ * while this one waits for the network. */
+typedef struct {
+	HashTable *typemap;
+	int cur_uniq_ns;
+	int soap_version;
+	sdlPtr sdl;
+	char *error_code;
+	zend_object *error_object;
+	bool use_soap_error_handler;
+	xmlCharEncodingHandlerPtr encoding;
+	HashTable *class_map;
+	int features;
+	int cur_uniq_ref;
+	HashTable *ref_map;
+	unsigned int decode_depth;
+} php_soap_request_state;
+
+static void php_soap_state_suspend(void *state)
+{
+	php_soap_request_state *saved = state;
+
+	saved->typemap = SOAP_GLOBAL(typemap);
+	saved->cur_uniq_ns = SOAP_GLOBAL(cur_uniq_ns);
+	saved->soap_version = SOAP_GLOBAL(soap_version);
+	saved->sdl = SOAP_GLOBAL(sdl);
+	saved->error_code = SOAP_GLOBAL(error_code);
+	saved->error_object = Z_OBJ(SOAP_GLOBAL(error_object));
+	saved->use_soap_error_handler = SOAP_GLOBAL(use_soap_error_handler);
+	saved->encoding = SOAP_GLOBAL(encoding);
+	saved->class_map = SOAP_GLOBAL(class_map);
+	saved->features = SOAP_GLOBAL(features);
+	saved->cur_uniq_ref = SOAP_GLOBAL(cur_uniq_ref);
+	saved->ref_map = SOAP_GLOBAL(ref_map);
+	saved->decode_depth = SOAP_GLOBAL(decode_depth);
+
+	SOAP_GLOBAL(typemap) = NULL;
+	SOAP_GLOBAL(cur_uniq_ns) = 0;
+	SOAP_GLOBAL(soap_version) = SOAP_1_1;
+	SOAP_GLOBAL(sdl) = NULL;
+	SOAP_GLOBAL(error_code) = NULL;
+	ZVAL_OBJ(&SOAP_GLOBAL(error_object), NULL);
+	SOAP_GLOBAL(use_soap_error_handler) = 0;
+	SOAP_GLOBAL(encoding) = NULL;
+	SOAP_GLOBAL(class_map) = NULL;
+	SOAP_GLOBAL(features) = 0;
+	SOAP_GLOBAL(cur_uniq_ref) = 0;
+	SOAP_GLOBAL(ref_map) = NULL;
+	SOAP_GLOBAL(decode_depth) = 0;
+}
+
+static void php_soap_state_resume(const void *state)
+{
+	const php_soap_request_state *saved = state;
+
+	SOAP_GLOBAL(typemap) = saved->typemap;
+	SOAP_GLOBAL(cur_uniq_ns) = saved->cur_uniq_ns;
+	SOAP_GLOBAL(soap_version) = saved->soap_version;
+	SOAP_GLOBAL(sdl) = saved->sdl;
+	SOAP_GLOBAL(error_code) = saved->error_code;
+	ZVAL_OBJ(&SOAP_GLOBAL(error_object), saved->error_object);
+	SOAP_GLOBAL(use_soap_error_handler) = saved->use_soap_error_handler;
+	SOAP_GLOBAL(encoding) = saved->encoding;
+	SOAP_GLOBAL(class_map) = saved->class_map;
+	SOAP_GLOBAL(features) = saved->features;
+	SOAP_GLOBAL(cur_uniq_ref) = saved->cur_uniq_ref;
+	SOAP_GLOBAL(ref_map) = saved->ref_map;
+	SOAP_GLOBAL(decode_depth) = saved->decode_depth;
+}
+
+static const php_request_state_ops php_soap_state_ops = {
+	.name = "soap",
+	/* scope: a call in progress keeps its state in the module globals while it runs */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "what a SoapClient or SoapServer call keeps in the module globals while it runs",
+	.size = sizeof(php_soap_request_state),
+	.suspend = php_soap_state_suspend,
+	.resume = php_soap_state_resume,
+};
+
 PHP_MINIT_FUNCTION(soap)
 {
+	php_request_state_register(&php_soap_state_ops);
 	/* TODO: add ini entry for always use soap errors */
 	php_soap_prepare_globals();
 	ZEND_INIT_MODULE_GLOBALS(soap, php_soap_init_globals, NULL);

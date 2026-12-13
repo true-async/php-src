@@ -58,6 +58,13 @@ struct _zend_mb_regex_globals {
 	OnigRegion *search_regs;
 	OnigOptionType regex_default_options;
 	OnigSyntaxType *regex_default_syntax;
+	/* what the script had set when it finished booting, see
+	 * php_mb_regex_request_reset() */
+	bool boot_saved;
+	OnigEncoding boot_mbctype;
+	const mbfl_encoding *boot_mbctype_mbfl_encoding;
+	OnigOptionType boot_regex_options;
+	OnigSyntaxType *boot_regex_syntax;
 };
 
 #define MBREX(g) (MBSTRG(mb_regex_globals)->g)
@@ -156,6 +163,59 @@ PHP_RSHUTDOWN_FUNCTION(mb_regex)
 	zend_hash_destroy(&MBREX(ht_rc));
 
 	return SUCCESS;
+}
+/* }}} */
+
+/* The reset hook of the "mbstring.regex" entry: a worker does not run
+ * RSHUTDOWN(mb_regex), so what a request did with mb_regex_encoding(),
+ * mb_regex_set_options() and mb_ereg_search_init() would stay for the next one,
+ * and the compiled patterns would pile up. The state is shared by the requests
+ * in flight (it is not switched), so it is only put back when the last one ends. */
+void php_mb_regex_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (!MBSTRG(mb_regex_globals)) {
+		return;
+	}
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		/* the state is shared: with requests in flight it holds their changes, not the boot state */
+		if (others_running) {
+			return;
+		}
+		MBREX(boot_saved) = true;
+		MBREX(boot_mbctype) = MBREX(current_mbctype);
+		MBREX(boot_mbctype_mbfl_encoding) = MBREX(current_mbctype_mbfl_encoding);
+		MBREX(boot_regex_options) = MBREX(regex_default_options);
+		MBREX(boot_regex_syntax) = MBREX(regex_default_syntax);
+		return;
+	}
+	if (others_running) {
+		return;
+	}
+
+	if (MBREX(boot_saved)) {
+		MBREX(current_mbctype) = MBREX(boot_mbctype);
+		MBREX(current_mbctype_mbfl_encoding) = MBREX(boot_mbctype_mbfl_encoding);
+		MBREX(regex_default_options) = MBREX(boot_regex_options);
+		MBREX(regex_default_syntax) = MBREX(boot_regex_syntax);
+	} else {
+		MBREX(current_mbctype) = MBREX(default_mbctype);
+		MBREX(current_mbctype_mbfl_encoding) = mbfl_name2encoding(php_mb_regex_get_default_mbctype());
+		MBREX(regex_default_options) = ONIG_OPTION_MULTILINE | ONIG_OPTION_SINGLELINE;
+		MBREX(regex_default_syntax) = ONIG_SYNTAX_RUBY;
+	}
+
+	if (!Z_ISUNDEF(MBREX(search_str))) {
+		zval_ptr_dtor(&MBREX(search_str));
+		ZVAL_UNDEF(&MBREX(search_str));
+	}
+	MBREX(search_pos) = 0;
+	MBREX(search_re) = NULL;
+	if (MBREX(search_regs) != NULL) {
+		onig_region_free(MBREX(search_regs), 1);
+		MBREX(search_regs) = NULL;
+	}
+	zend_hash_clean(&MBREX(ht_rc));
 }
 /* }}} */
 

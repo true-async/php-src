@@ -15,6 +15,7 @@
 
 #include "php.h"
 #include "php_assert.h"
+#include "php_dir.h"
 #include "php_crypt.h"
 #include "php_streams.h"
 #include "php_main.h"
@@ -276,6 +277,370 @@ PHPAPI double php_get_inf(void) /* {{{ */
 #define BASIC_MSHUTDOWN_SUBMODULE(module) \
 	PHP_MSHUTDOWN(module)(SHUTDOWN_FUNC_ARGS_PASSTHRU);
 
+/* what the script configured before its first request, see php_request_state_reset();
+ * the locale is NULL outside of a request */
+ZEND_TLS char *basic_boot_locale = NULL;
+ZEND_TLS int basic_boot_umask;
+ZEND_TLS size_t basic_boot_tick_count;
+ZEND_TLS char *basic_boot_cwd = NULL;
+ZEND_TLS zend_string *basic_boot_ctype_string = NULL;
+ZEND_TLS bool basic_boot_locale_changed;
+ZEND_TLS HashTable *basic_boot_user_filter_map = NULL;
+
+static void run_user_tick_functions(int tick_count, void *arg);
+#ifdef HAVE_PUTENV
+ZEND_TLS HashTable basic_boot_putenv_ht;
+#endif
+
+/* The state of the process, which requests that overlap share on purpose: none
+ * of it is switched. What the script set up before its first request is kept and
+ * what a request leaves behind is put back, but only when no other request is
+ * in flight (others_running): it is theirs too. */
+
+/* register_tick_function() */
+static void php_basic_ticks_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (others_running) {
+		return;
+	}
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		basic_boot_tick_count = BG(user_tick_functions) ? zend_llist_count(BG(user_tick_functions)) : 0;
+		return;
+	}
+
+	if (BG(user_tick_functions)) {
+		/* the ones registered while booting stay */
+		while (zend_llist_count(BG(user_tick_functions)) > basic_boot_tick_count) {
+			zend_llist_remove_tail(BG(user_tick_functions));
+		}
+		if (basic_boot_tick_count == 0) {
+			php_remove_tick_function(run_user_tick_functions, NULL);
+			zend_llist_destroy(BG(user_tick_functions));
+			efree(BG(user_tick_functions));
+			BG(user_tick_functions) = NULL;
+		}
+	}
+}
+
+/* assert_options() */
+static void php_basic_assert_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (!others_running) {
+		php_assert_request_reset(phase, others_running);
+	}
+}
+
+/* openlog() */
+static void php_basic_syslog_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (!others_running) {
+		php_syslog_request_reset(phase, others_running);
+	}
+}
+
+/* what getmyuid(), getlastmod() and friends cache about the script */
+static void php_basic_script_info_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END && !others_running) {
+		BG(page_uid) = -1;
+		BG(page_gid) = -1;
+		BG(page_inode) = -1;
+		BG(page_mtime) = -1;
+	}
+}
+
+/* setlocale(), umask(), putenv() */
+static void php_basic_environment_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (others_running) {
+		return;
+	}
+
+	if (phase == PHP_REQUEST_RESET_END) {
+		/* the system temporary directory is looked up again, see putenv() */
+		if (PG(php_sys_temp_dir)) {
+			efree(PG(php_sys_temp_dir));
+			PG(php_sys_temp_dir) = NULL;
+		}
+
+		if (BG(ctype_string)) {
+			zend_string_release(BG(ctype_string));
+		}
+		BG(ctype_string) = basic_boot_ctype_string;
+		BG(locale_changed) = basic_boot_locale_changed;
+		basic_boot_ctype_string = NULL;
+	}
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		basic_boot_ctype_string = BG(ctype_string) ? zend_string_copy(BG(ctype_string)) : NULL;
+		basic_boot_locale_changed = BG(locale_changed);
+		basic_boot_locale = estrdup(setlocale(LC_ALL, NULL));
+		basic_boot_umask = umask(077);
+		umask(basic_boot_umask);
+#ifdef HAVE_PUTENV
+		/* destroying the request's table restores the values from before */
+		basic_boot_putenv_ht = BG(putenv_ht);
+		zend_hash_init(&BG(putenv_ht), 1, NULL, php_putenv_destructor, 0);
+#endif
+	} else if (basic_boot_locale) {
+#ifdef HAVE_PUTENV
+		tsrm_env_lock();
+		zend_hash_destroy(&BG(putenv_ht));
+		tsrm_env_unlock();
+		BG(putenv_ht) = basic_boot_putenv_ht;
+#endif
+		umask(basic_boot_umask);
+		if (strcmp(setlocale(LC_ALL, NULL), basic_boot_locale) != 0) {
+			setlocale(LC_ALL, basic_boot_locale);
+			zend_update_current_locale();
+		}
+		efree(basic_boot_locale);
+		basic_boot_locale = NULL;
+	}
+}
+
+static const php_request_state_ops php_basic_shared_state_ops[] = {
+	{
+		.name = "standard.ticks",
+		/* scope: the tick functions are one list for the request */
+		.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+		.description = "register_tick_function()",
+		.flags = PHP_REQUEST_STATE_SHARED,
+		.reset = php_basic_ticks_reset,
+	},
+	{
+		.name = "standard.assert",
+		/* scope: assert_options() are ini-backed settings a flow makes */
+		.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+		.description = "assert_options(), including the callback",
+		.flags = PHP_REQUEST_STATE_SHARED,
+		.reset = php_basic_assert_reset,
+	},
+	{
+		.name = "standard.syslog",
+		/* scope: the syslog identity is process wide libc state */
+		.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+		.description = "the syslog identity and options (openlog())",
+		.flags = PHP_REQUEST_STATE_SHARED,
+		.reset = php_basic_syslog_reset,
+	},
+	{
+		.name = "standard.script_info",
+		/* scope: what getmyuid() and getlastmod() cache describes the script file, same for every flow */
+		.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+		.description = "what getmyuid(), getmygid(), getmyinode() and getlastmod() cache about the script",
+		.flags = PHP_REQUEST_STATE_SHARED,
+		.reset = php_basic_script_info_reset,
+	},
+	{
+		.name = "standard.environment",
+		/* scope: locale, umask, putenv() and the temporary directory are process wide OS state */
+		.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+		.description = "the locale (setlocale()), umask(), putenv() and the system temporary directory",
+		.flags = PHP_REQUEST_STATE_SHARED,
+		.reset = php_basic_environment_reset,
+	},
+};
+
+/* What belongs to one request even while others run: the stream wrappers,
+ * filters and default context, the default directory handle and the working
+ * directory. They are put back to what the script set up when the request ends. */
+static void php_basic_request_scope_reset(php_request_reset_phase phase, bool others_running)
+{
+	php_dir_request_reset();
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		char cwd[MAXPATHLEN];
+
+		/* what an earlier script left here belongs to a request that is over */
+		basic_boot_cwd = NULL;
+		if (VCWD_GETCWD(cwd, MAXPATHLEN)) {
+			basic_boot_cwd = estrdup(cwd);
+		}
+		basic_boot_user_filter_map = NULL;
+		if (BG(user_filter_map)) {
+			basic_boot_user_filter_map = zend_array_dup(BG(user_filter_map));
+		}
+		BG(cwd_changed) = false;
+		return;
+	}
+
+	/* stream_context_set_default() and friends */
+	if (FG(default_context)) {
+		zend_list_delete(FG(default_context)->res);
+		FG(default_context) = NULL;
+	}
+
+	/* stream_filter_register() */
+	if (BG(user_filter_map)) {
+		zend_hash_destroy(BG(user_filter_map));
+		efree(BG(user_filter_map));
+	}
+	BG(user_filter_map) = basic_boot_user_filter_map;
+	basic_boot_user_filter_map = NULL;
+
+	if (basic_boot_cwd) {
+		if (BG(cwd_changed) && VCWD_CHDIR(basic_boot_cwd) != 0) {
+			/* the directory is gone: keep going from where we are */
+		}
+		efree(basic_boot_cwd);
+		basic_boot_cwd = NULL;
+	}
+	BG(cwd_changed) = false;
+}
+
+/* See php_request_state_ops: the state above, of a request that waits. A new
+ * request starts from what the script set up. The working directory is process
+ * wide, so it is changed back and forth: only when a request used chdir(). */
+typedef struct {
+	php_stream_context *default_context;
+	HashTable *user_filter_map;
+	zend_resource *default_dir;
+	char *cwd;
+	/* strtok() keeps its position in the module globals between calls, and the
+	 * callback of usort() and friends and the data of a serialize() or
+	 * unserialize() in progress stay there while a callback or magic method
+	 * runs: any of them can wait for IO. */
+	zend_string *strtok_string;
+	char *strtok_last;
+	size_t strtok_len;
+	char strtok_table[256];
+	zval last_http_headers;
+	zend_fcall_info user_compare_fci;
+	zend_fcall_info_cache user_compare_fci_cache;
+	unsigned serialize_lock;
+	char serialize[sizeof(((php_basic_globals *) 0)->serialize)];
+	char unserialize[sizeof(((php_basic_globals *) 0)->unserialize)];
+} php_basic_request_state;
+
+static void php_basic_state_suspend(void *state)
+{
+	php_basic_request_state *saved = state;
+
+	saved->default_context = FG(default_context);
+	FG(default_context) = NULL;
+	saved->user_filter_map = BG(user_filter_map);
+	BG(user_filter_map) = basic_boot_user_filter_map ? zend_array_dup(basic_boot_user_filter_map) : NULL;
+	saved->default_dir = php_dir_swap_default_dir(NULL);
+
+	saved->cwd = NULL;
+	if (BG(cwd_changed) && basic_boot_cwd) {
+		char cwd[MAXPATHLEN];
+
+		if (VCWD_GETCWD(cwd, MAXPATHLEN)) {
+			saved->cwd = estrdup(cwd);
+		}
+		if (VCWD_CHDIR(basic_boot_cwd) != 0) {
+			/* the directory is gone */
+		}
+		BG(cwd_changed) = false;
+	}
+
+	saved->strtok_string = BG(strtok_string);
+	saved->strtok_last = BG(strtok_last);
+	saved->strtok_len = BG(strtok_len);
+	memcpy(saved->strtok_table, BG(strtok_table), sizeof(saved->strtok_table));
+	BG(strtok_string) = NULL;
+	BG(strtok_last) = NULL;
+	BG(strtok_len) = 0;
+	memset(BG(strtok_table), 0, sizeof(BG(strtok_table)));
+
+	ZVAL_COPY_VALUE(&saved->last_http_headers, &BG(last_http_headers));
+	ZVAL_UNDEF(&BG(last_http_headers));
+
+	saved->user_compare_fci = BG(user_compare_fci);
+	saved->user_compare_fci_cache = BG(user_compare_fci_cache);
+	BG(user_compare_fci) = empty_fcall_info;
+	BG(user_compare_fci_cache) = empty_fcall_info_cache;
+
+	saved->serialize_lock = BG(serialize_lock);
+	memcpy(saved->serialize, &BG(serialize), sizeof(saved->serialize));
+	memcpy(saved->unserialize, &BG(unserialize), sizeof(saved->unserialize));
+	BG(serialize_lock) = 0;
+	memset(&BG(serialize), 0, sizeof(BG(serialize)));
+	memset(&BG(unserialize), 0, sizeof(BG(unserialize)));
+}
+
+static void php_basic_state_resume(const void *state)
+{
+	const php_basic_request_state *saved = state;
+	zend_resource *dir;
+
+	if (FG(default_context)) {
+		zend_list_delete(FG(default_context)->res);
+	}
+	FG(default_context) = saved->default_context;
+	if (BG(user_filter_map)) {
+		zend_hash_destroy(BG(user_filter_map));
+		efree(BG(user_filter_map));
+	}
+	BG(user_filter_map) = saved->user_filter_map;
+	dir = php_dir_swap_default_dir(saved->default_dir);
+	if (dir) {
+		zend_list_delete(dir);
+	}
+
+	if (saved->cwd) {
+		if (VCWD_CHDIR(saved->cwd) == 0) {
+			BG(cwd_changed) = true;
+		}
+		efree(saved->cwd);
+	}
+
+	if (BG(strtok_string)) {
+		zend_string_release(BG(strtok_string));
+	}
+	BG(strtok_string) = saved->strtok_string;
+	BG(strtok_last) = saved->strtok_last;
+	BG(strtok_len) = saved->strtok_len;
+	memcpy(BG(strtok_table), saved->strtok_table, sizeof(BG(strtok_table)));
+
+	zval_ptr_dtor(&BG(last_http_headers));
+	ZVAL_COPY_VALUE(&BG(last_http_headers), &saved->last_http_headers);
+
+	BG(user_compare_fci) = saved->user_compare_fci;
+	BG(user_compare_fci_cache) = saved->user_compare_fci_cache;
+
+	BG(serialize_lock) = saved->serialize_lock;
+	memcpy(&BG(serialize), saved->serialize, sizeof(saved->serialize));
+	memcpy(&BG(unserialize), saved->unserialize, sizeof(saved->unserialize));
+}
+
+static void php_basic_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	php_basic_request_scope_reset(phase, others_running);
+
+	if (BG(strtok_string)) {
+		zend_string_release(BG(strtok_string));
+		BG(strtok_string) = NULL;
+	}
+	BG(strtok_last) = NULL;
+	memset(BG(strtok_table), 0, 256);
+
+	zval_ptr_dtor(&BG(last_http_headers));
+	ZVAL_UNDEF(&BG(last_http_headers));
+
+	php_clear_stat_cache(false, NULL, 0);
+
+	if (phase == PHP_REQUEST_RESET_END) {
+		/* output_add_rewrite_var() and session.use_trans_sid */
+		PHP_RSHUTDOWN(url_scanner_ex)(MODULE_PERSISTENT, 0);
+		PHP_RINIT(url_scanner_ex)(MODULE_PERSISTENT, 0);
+	}
+}
+
+static const php_request_state_ops php_basic_state_ops = {
+	.name = "standard.request",
+	/* scope: default stream context, filter map and the working directory (process wide) are shared by the flows; only the default opendir() handle is flow-like */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the default stream context, stream_filter_register() map, the default opendir() handle, the working directory (put back only for a request that used chdir()), strtok() position, http_get_last_response_headers(), the callback of usort() and the like and the state of a serialize() or unserialize() in progress",
+	.size = sizeof(php_basic_request_state),
+	.suspend = php_basic_state_suspend,
+	.resume = php_basic_state_resume,
+	.reset = php_basic_request_reset,
+};
+
 PHP_MINIT_FUNCTION(basic) /* {{{ */
 {
 #ifdef ZTS
@@ -348,6 +713,11 @@ PHP_MINIT_FUNCTION(basic) /* {{{ */
 	php_register_url_stream_wrapper("data", &php_stream_rfc2397_wrapper);
 	php_register_url_stream_wrapper("http", &php_stream_http_wrapper);
 	php_register_url_stream_wrapper("ftp", &php_stream_ftp_wrapper);
+
+	for (size_t i = 0; i < sizeof(php_basic_shared_state_ops) / sizeof(php_basic_shared_state_ops[0]); i++) {
+		php_request_state_register(&php_basic_shared_state_ops[i]);
+	}
+	php_request_state_register(&php_basic_state_ops);
 
 	return SUCCESS;
 }
@@ -440,8 +810,16 @@ PHP_RSHUTDOWN_FUNCTION(basic) /* {{{ */
 #ifdef HAVE_PUTENV
 	tsrm_env_lock();
 	zend_hash_destroy(&BG(putenv_ht));
+	/* the script ended in the middle of a request */
+	if (basic_boot_locale) {
+		zend_hash_destroy(&basic_boot_putenv_ht);
+	}
 	tsrm_env_unlock();
 #endif
+	if (basic_boot_locale) {
+		efree(basic_boot_locale);
+		basic_boot_locale = NULL;
+	}
 
 	if (BG(umask) != -1) {
 		umask(BG(umask));

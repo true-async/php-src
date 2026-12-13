@@ -22,6 +22,7 @@
 #endif
 
 #include "php.h"
+#include "php_request_context.h"
 #include "Zend/zend_enum.h"
 #include "main/php_network.h"
 #include "ext/standard/info.h"
@@ -2454,10 +2455,46 @@ const php_snmp_prop_handler php_snmp_property_entries[] = {
 };
 /* }}} */
 
+static PHP_RINIT_FUNCTION(snmp);
+static PHP_RSHUTDOWN_FUNCTION(snmp);
+
+/* A worker does not run RINIT and RSHUTDOWN for each request. What the script
+ * set up while booting is the state every request starts from (RINIT saves it);
+ * what a request changed in the library's output and MIB options, the loaded
+ * MIBs and the value retrieval method is put back when the last request in
+ * flight ends. The options are the library's own, one set for the process, and
+ * the calls block the child. */
+static void php_snmp_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		/* the options are shared: with requests in flight they hold their changes, not the boot state */
+		if (!others_running) {
+			PHP_RINIT(snmp)(0, 0);
+		}
+		return;
+	}
+	if (others_running) {
+		return;
+	}
+	PHP_RSHUTDOWN(snmp)(0, 0);
+	SNMP_G(valueretrieval) = SNMP_VALUE_LIBRARY;
+}
+
+static const php_request_state_ops php_snmp_state_ops = {
+	.name = "snmp",
+	/* scope: the output and MIB options of the library are set and read by one flow */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the library's output and MIB options, the loaded MIBs and snmp_set_valueretrieval(), put back when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = php_snmp_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(snmp)
 {
 	netsnmp_log_handler *logh;
+
+	php_request_state_register(&php_snmp_state_ops);
 
 	init_snmp("snmpapp");
 	/* net-snmp corrupts the CTYPE locale during initialization. */

@@ -23,4 +23,7 @@ PHP_RINIT_FUNCTION(dir);
 #define PHP_SCANDIR_SORT_DESCENDING 1
 #define PHP_SCANDIR_SORT_NONE 2
 
+PHPAPI void php_dir_request_reset(void);
+PHPAPI zend_resource *php_dir_swap_default_dir(zend_resource *res);
+
 #endif /* PHP_DIR_H */

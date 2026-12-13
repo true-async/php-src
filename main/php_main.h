@@ -64,6 +64,11 @@ PHPAPI zend_result php_lint_script(zend_file_handle *file);
 PHPAPI void php_handle_aborted_connection(void);
 PHPAPI int php_handle_auth_data(const char *auth);
 
+/* Request state that a SAPI can set aside and bring back, and the reset that
+ * runs between requests of one script: see php_request_context.h. */
+#include "php_request_context.h"
+#include "php_worker.h"
+
 PHPAPI void php_html_puts(const char *str, size_t siz);
 PHPAPI zend_result php_stream_open_for_zend_ex(zend_file_handle *handle, int mode);
 

@@ -18,6 +18,7 @@
 #endif
 
 #include "php.h"
+#include "php_request_context.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "ext/pdo/php_pdo.h"
@@ -188,11 +189,35 @@ PHP_RSHUTDOWN_FUNCTION(pdo_dblib)
 	return SUCCESS;
 }
 
+/* The fallback error record of the library's callbacks (what a failed connect
+ * leaves, before there is a handle to keep it): RSHUTDOWN frees it, and a worker
+ * does not run RSHUTDOWN for each request. The record is shared by the requests
+ * in flight, as the library's own state is; the calls block the child, so it is
+ * freed when the last one ends. */
+static void php_pdo_dblib_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (others_running) {
+		return;
+	}
+	PHP_RSHUTDOWN(pdo_dblib)(0, 0);
+}
+
+static const php_request_state_ops php_pdo_dblib_state_ops = {
+	.name = "pdo_dblib",
+	/* scope: the error of the call a flow just made */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the error record the FreeTDS callbacks fill before a connection has a handle to keep it, freed when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = php_pdo_dblib_request_reset,
+};
+
 #define REGISTER_PDO_DBLIB_CLASS_CONST_LONG_DEPRECATED_ALIAS_85(base_name, value) \
 		REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_ALIAS_85(base_name, "DBLIB_", "Pdo\\Dblib::", value)
 
 PHP_MINIT_FUNCTION(pdo_dblib)
 {
+	php_request_state_register(&php_pdo_dblib_state_ops);
+
 	REGISTER_PDO_DBLIB_CLASS_CONST_LONG_DEPRECATED_ALIAS_85("ATTR_CONNECTION_TIMEOUT", (long) PDO_DBLIB_ATTR_CONNECTION_TIMEOUT);
 	REGISTER_PDO_DBLIB_CLASS_CONST_LONG_DEPRECATED_ALIAS_85("ATTR_QUERY_TIMEOUT", (long) PDO_DBLIB_ATTR_QUERY_TIMEOUT);
 	REGISTER_PDO_DBLIB_CLASS_CONST_LONG_DEPRECATED_ALIAS_85("ATTR_STRINGIFY_UNIQUEIDENTIFIER", (long) PDO_DBLIB_ATTR_STRINGIFY_UNIQUEIDENTIFIER);

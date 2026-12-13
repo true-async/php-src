@@ -21,6 +21,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "SAPI.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
@@ -1405,6 +1406,35 @@ PHP_INI_END()
 
 /* }}} */
 
+/* See php_request_state_reset(). The client's Accept-Encoding is remembered per
+ * request. */
+static void php_zlib_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	zend_module_entry *module = &php_zlib_module_entry;
+
+	/* the request that just ended is still bound: its Accept-Encoding must not
+	 * start a compression handler that appends to its response */
+	if (phase == PHP_REQUEST_RESET_BASELINE && others_running) {
+		return;
+	}
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		module->request_startup_func(module->type, module->module_number);
+	} else if (module->request_shutdown_func) {
+		module->request_shutdown_func(module->type, module->module_number);
+	}
+}
+
+/* Not switched: it is put back at the end of every request, and the
+ * Accept-Encoding of a request that ended is not the next one's. */
+static const php_request_state_ops php_zlib_state_ops = {
+	.name = "zlib",
+	/* scope: the client Accept-Encoding and the compression handler belong to the one response */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the client's Accept-Encoding and the compression handler it starts, put back when a request ends",
+	.reset = php_zlib_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 static PHP_MINIT_FUNCTION(zlib)
 {
@@ -1440,6 +1470,8 @@ static PHP_MINIT_FUNCTION(zlib)
 	register_zlib_symbols(module_number);
 
 	REGISTER_INI_ENTRIES();
+	php_request_state_register(&php_zlib_state_ops);
+
 	return SUCCESS;
 }
 /* }}} */

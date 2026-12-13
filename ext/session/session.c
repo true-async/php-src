@@ -32,6 +32,7 @@
 #include "php_ini.h"
 #include "rfc1867.h"
 #include "php_variables.h"
+#include "php_main.h"
 #include "php_session.h"
 #include "session_arginfo.h"
 #include "ext/standard/php_var.h"
@@ -124,6 +125,7 @@ static inline void php_rinit_session_globals(void)
 	PS(mod_user_is_open) = false;
 	PS(mod_user_uses_object_methods_as_handlers) = false;
 	PS(define_sid) = true;
+	PS(send_cookie) = false;
 	PS(session_vars) = NULL;
 	PS(module_number) = my_module_number;
 	PS(in_rfc1867_update) = false;
@@ -629,7 +631,7 @@ static PHP_INI_MH(OnUpdateSaveHandler)
 	}
 
 	/* "user" save handler should not be set by user */
-	if (!PS(set_handler) && new_module == ps_user_ptr) {
+	if (!PS(set_handler) && !php_request_ini_restoring && new_module == ps_user_ptr) {
 		php_error_docref(NULL, err_type, "Session save handler \"user\" cannot be set by ini_set()");
 		return FAILURE;
 	}
@@ -2976,6 +2978,7 @@ static PHP_GINIT_FUNCTION(ps)
 	ps_globals->serializer = NULL;
 	ps_globals->mod_data = NULL;
 	ps_globals->in_rfc1867_update = false;
+	ps_globals->send_cookie = false;
 	ps_globals->rfc1867_enabled = false;
 	ps_globals->session_status = php_session_none;
 	ps_globals->default_mod = NULL;
@@ -3033,8 +3036,231 @@ static int session_handler_interface_gets_implemented(zend_class_entry *self, ze
 	return SUCCESS;
 }
 
+/* Forgets everything about the current session. User save handlers stay
+ * registered. */
+static void php_session_forget(void)
+{
+	bool uses_object_handlers = PS(mod_user_uses_object_methods_as_handlers);
+
+	php_rshutdown_session_globals();
+	php_rinit_session_globals();
+	PS(mod_user_uses_object_methods_as_handlers) = uses_object_handlers;
+}
+
+#define PHP_SESSION_USER_HANDLERS 9
+
+/* See php_request_state_ops: what a request that waits in the middle of a
+ * session (between session_start() and its end) holds, so that another request
+ * can run and start its own. */
+typedef struct {
+	zend_string *id;
+	void *mod_data;
+	php_session_status session_status;
+	bool send_cookie;
+	bool define_sid;
+	zend_string *session_vars;
+	zval http_session_vars;
+	zend_string *session_started_filename;
+	uint32_t session_started_lineno;
+	bool mod_user_is_open;
+	bool in_save_handler;
+	bool in_rfc1867_update;
+	/* handlers a request registered with session_set_save_handler() */
+	zval user_names[PHP_SESSION_USER_HANDLERS];
+	bool mod_user_implemented;
+	bool mod_user_uses_object_methods_as_handlers;
+	const ps_module *mod;
+	const ps_module *default_mod;
+} php_session_request_state;
+
+static_assert(sizeof(((php_ps_globals *) 0)->mod_user_names) == PHP_SESSION_USER_HANDLERS * sizeof(zval),
+	"mod_user_names must be an array of zvals");
+
+/* what the script registered while it booted: every request starts from it */
+ZEND_TLS zval php_session_boot_names[PHP_SESSION_USER_HANDLERS];
+ZEND_TLS const ps_module *php_session_boot_mod;
+ZEND_TLS bool php_session_boot_implemented;
+ZEND_TLS bool php_session_boot_uses_object_methods;
+ZEND_TLS const ps_module *php_session_boot_default_mod;
+ZEND_TLS bool php_session_boot_captured;
+
+static zval *php_session_live_names(void)
+{
+	return (zval *) &PS(mod_user_names);
+}
+
+static void php_session_drop_names(zval *names)
+{
+	for (int i = 0; i < PHP_SESSION_USER_HANDLERS; i++) {
+		if (!Z_ISUNDEF(names[i])) {
+			zval_ptr_dtor(&names[i]);
+			ZVAL_UNDEF(&names[i]);
+		}
+	}
+}
+
+/* the live handlers become the ones the script registered while it booted */
+static void php_session_use_boot_handlers(void)
+{
+	zval *live = php_session_live_names();
+
+	php_session_drop_names(live);
+	for (int i = 0; i < PHP_SESSION_USER_HANDLERS; i++) {
+		ZVAL_COPY(&live[i], &php_session_boot_names[i]);
+	}
+	PS(mod_user_implemented) = php_session_boot_implemented;
+	PS(mod_user_uses_object_methods_as_handlers) = php_session_boot_uses_object_methods;
+	PS(default_mod) = php_session_boot_default_mod;
+}
+
+static void php_session_state_suspend(void *state)
+{
+	php_session_request_state *saved = state;
+
+	saved->id = PS(id);
+	saved->mod_data = PS(mod_data);
+	saved->session_status = PS(session_status);
+	saved->send_cookie = PS(send_cookie);
+	saved->define_sid = PS(define_sid);
+	saved->session_vars = PS(session_vars);
+	ZVAL_COPY_VALUE(&saved->http_session_vars, &PS(http_session_vars));
+	saved->session_started_filename = PS(session_started_filename);
+	saved->session_started_lineno = PS(session_started_lineno);
+	saved->mod_user_is_open = PS(mod_user_is_open);
+	saved->in_save_handler = PS(in_save_handler);
+	saved->in_rfc1867_update = PS(in_rfc1867_update);
+	memcpy(saved->user_names, php_session_live_names(), sizeof(saved->user_names));
+	saved->mod_user_implemented = PS(mod_user_implemented);
+	saved->mod_user_uses_object_methods_as_handlers = PS(mod_user_uses_object_methods_as_handlers);
+	saved->mod = PS(mod);
+	saved->default_mod = PS(default_mod);
+
+	/* the state of a request that has not started a session */
+	memset(php_session_live_names(), 0, sizeof(saved->user_names));
+	php_session_use_boot_handlers();
+	if (php_session_boot_mod) {
+		PS(mod) = php_session_boot_mod;
+	}
+	PS(id) = NULL;
+	PS(mod_data) = NULL;
+	PS(session_status) = php_session_none;
+	PS(define_sid) = true;
+	PS(send_cookie) = false;
+	PS(session_vars) = NULL;
+	ZVAL_UNDEF(&PS(http_session_vars));
+	PS(session_started_filename) = NULL;
+	PS(session_started_lineno) = 0;
+	PS(mod_user_is_open) = false;
+	PS(in_save_handler) = false;
+	PS(in_rfc1867_update) = false;
+}
+
+static void php_session_state_resume(const void *state)
+{
+	const php_session_request_state *saved = state;
+
+	/* the module is idle between requests: what is left was started by code
+	 * that ran outside any request, and belongs to nobody */
+	if (PS(id) || PS(mod_data) || PS(session_vars) || !Z_ISUNDEF(PS(http_session_vars))) {
+		php_session_forget();
+	}
+
+	PS(id) = saved->id;
+	PS(mod_data) = saved->mod_data;
+	PS(session_status) = saved->session_status;
+	PS(send_cookie) = saved->send_cookie;
+	PS(define_sid) = saved->define_sid;
+	PS(session_vars) = saved->session_vars;
+	ZVAL_COPY_VALUE(&PS(http_session_vars), &saved->http_session_vars);
+	PS(session_started_filename) = saved->session_started_filename;
+	PS(session_started_lineno) = saved->session_started_lineno;
+	PS(mod_user_is_open) = saved->mod_user_is_open;
+	PS(in_save_handler) = saved->in_save_handler;
+	PS(in_rfc1867_update) = saved->in_rfc1867_update;
+	php_session_drop_names(php_session_live_names());
+	memcpy(php_session_live_names(), saved->user_names, sizeof(saved->user_names));
+	PS(mod_user_implemented) = saved->mod_user_implemented;
+	PS(mod_user_uses_object_methods_as_handlers) = saved->mod_user_uses_object_methods_as_handlers;
+	PS(mod) = saved->mod;
+	PS(default_mod) = saved->default_mod;
+}
+
+/* See php_request_state_reset(). */
+static void php_session_request(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		/* session.auto_start started one while the script booted */
+		if (PS(session_status) == php_session_active) {
+			php_session_abort();
+		}
+		php_session_forget();
+
+		/* what the script set up while it booted, recorded once: the baseline
+		 * call after a request ends with others in flight runs while the module
+		 * still holds that request's handler */
+		if (!php_session_boot_captured) {
+			php_session_boot_captured = true;
+			php_session_boot_mod = PS(mod);
+			if (!php_session_boot_mod) {
+				/* chosen when the first session starts: the ini value says which */
+				const char *handler = zend_ini_string("session.save_handler", sizeof("session.save_handler") - 1, 0);
+
+				if (handler) {
+					php_session_boot_mod = _php_find_ps_module(handler);
+				}
+			}
+			for (int i = 0; i < PHP_SESSION_USER_HANDLERS; i++) {
+				ZVAL_COPY(&php_session_boot_names[i], &php_session_live_names()[i]);
+			}
+			php_session_boot_implemented = PS(mod_user_implemented);
+			php_session_boot_uses_object_methods = PS(mod_user_uses_object_methods_as_handlers);
+			php_session_boot_default_mod = PS(default_mod);
+		}
+
+		/* this is the end of a request with others still running: the cookie
+		 * bound now is that request's, not the next one's */
+		if (PS(auto_start) && !others_running) {
+			php_session_start();
+		}
+		return;
+	}
+
+	if (PS(session_status) == php_session_active) {
+		php_session_flush(true);
+	}
+	php_session_forget();
+
+	/* ini_set() cannot select the "user" handler, so restoring the one the
+	 * script registered has to happen here */
+	php_session_use_boot_handlers();
+	if (php_session_boot_mod == &ps_mod_user && PS(mod) != php_session_boot_mod) {
+		zend_string *name = ZSTR_INIT_LITERAL("session.save_handler", false);
+		zend_string *value = ZSTR_INIT_LITERAL("user", false);
+
+		PS(set_handler) = true;
+		zend_alter_ini_entry_ex(name, value, PHP_INI_SYSTEM, PHP_INI_STAGE_DEACTIVATE, true);
+		PS(set_handler) = false;
+
+		zend_string_release(value);
+		zend_string_release(name);
+	}
+	PS(default_mod) = php_session_boot_default_mod;
+}
+
+static const php_request_state_ops php_session_state_ops = {
+	.name = "session",
+	/* scope: one session per request: its id, data and handlers */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the session in progress, $_SESSION, handlers set with session_set_save_handler()",
+	.size = sizeof(php_session_request_state),
+	.suspend = php_session_state_suspend,
+	.resume = php_session_state_resume,
+	.reset = php_session_request,
+};
+
 static PHP_MINIT_FUNCTION(session)
 {
+	php_request_state_register(&php_session_state_ops);
 	zend_register_auto_global(zend_string_init_interned(ZEND_STRL("_SESSION"), true), false, NULL);
 
 	my_module_number = module_number;

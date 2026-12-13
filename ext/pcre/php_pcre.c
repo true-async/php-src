@@ -15,6 +15,7 @@
 #include "php.h"
 #include "php_ini.h"
 #include "php_pcre.h"
+#include "php_main.h"
 #include "ext/standard/info.h"
 #include "ext/standard/basic_functions.h"
 #include "zend_smart_str.h"
@@ -407,6 +408,28 @@ static PHP_MINFO_FUNCTION(pcre)
 }
 /* }}} */
 
+/* what preg_last_error() reports */
+static void php_pcre_state_suspend(void *state)
+{
+	*(php_pcre_error_code *) state = PCRE_G(error_code);
+	PCRE_G(error_code) = PHP_PCRE_NO_ERROR;
+}
+
+static void php_pcre_state_resume(const void *state)
+{
+	PCRE_G(error_code) = *(const php_pcre_error_code *) state;
+}
+
+static const php_request_state_ops php_pcre_state_ops = {
+	.name = "pcre",
+	/* scope: preg_last_error() is the result of the match a flow just ran */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "preg_last_error(), preg_last_error_msg()",
+	.size = sizeof(php_pcre_error_code),
+	.suspend = php_pcre_state_suspend,
+	.resume = php_pcre_state_resume,
+};
+
 /* {{{ PHP_MINIT_FUNCTION(pcre) */
 static PHP_MINIT_FUNCTION(pcre)
 {
@@ -425,6 +448,8 @@ static PHP_MINIT_FUNCTION(pcre)
 	php_pcre_version = _pcre2_config_str(PCRE2_CONFIG_VERSION);
 
 	register_php_pcre_symbols(module_number);
+
+	php_request_state_register(&php_pcre_state_ops);
 
 	return SUCCESS;
 }

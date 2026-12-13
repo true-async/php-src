@@ -18,6 +18,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "SAPI.h"
 
 #include "zend_variables.h"
@@ -983,6 +984,97 @@ PHP_LIBXML_API void php_libxml_switch_context(const zval *context, zval *oldcont
 	}
 }
 
+/* See php_request_state_reset(). */
+static void php_libxml_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END) {
+		if (ZEND_FCC_INITIALIZED(LIBXML(entity_loader_callback))) {
+			zend_fcc_dtor(&LIBXML(entity_loader_callback));
+		}
+		LIBXML(entity_loader_disabled) = false;
+		/* the context set by libxml_set_streams_context() holds a reference */
+		zval_ptr_dtor(&LIBXML(stream_context));
+		ZVAL_UNDEF(&LIBXML(stream_context));
+		/* as RSHUTDOWN does: internal errors are off again for the next request */
+		smart_str_free(&LIBXML(error_buffer));
+		if (LIBXML(error_list)) {
+			zend_llist_destroy(LIBXML(error_list));
+			efree(LIBXML(error_list));
+			LIBXML(error_list) = NULL;
+		}
+		xmlSetStructuredErrorFunc(NULL, NULL);
+	}
+
+	xmlResetLastError();
+	if (LIBXML(error_list)) {
+		zend_llist_clean(LIBXML(error_list));
+	}
+}
+
+
+/* See php_request_state_ops: what libxml_use_internal_errors(), libxml_set_streams_context()
+ * and libxml_set_external_entity_loader() set belongs to one request. */
+typedef struct {
+	zval stream_context;
+	smart_str error_buffer;
+	zend_llist *error_list;
+	zend_fcall_info_cache entity_loader_callback;
+	bool entity_loader_disabled;
+} php_libxml_request_state;
+
+static void php_libxml_state_suspend(void *state)
+{
+	php_libxml_request_state *saved = state;
+
+	ZVAL_COPY_VALUE(&saved->stream_context, &LIBXML(stream_context));
+	saved->error_buffer = LIBXML(error_buffer);
+	saved->error_list = LIBXML(error_list);
+	saved->entity_loader_callback = LIBXML(entity_loader_callback);
+	saved->entity_loader_disabled = LIBXML(entity_loader_disabled);
+
+	ZVAL_UNDEF(&LIBXML(stream_context));
+	LIBXML(error_buffer).s = NULL;
+	LIBXML(error_buffer).a = 0;
+	LIBXML(error_list) = NULL;
+	LIBXML(entity_loader_callback) = empty_fcall_info_cache;
+	LIBXML(entity_loader_disabled) = false;
+	xmlSetStructuredErrorFunc(NULL, NULL);
+}
+
+static void php_libxml_state_resume(const void *state)
+{
+	const php_libxml_request_state *saved = state;
+
+	/* a request that ended meanwhile left nothing, but do not leak if it did */
+	smart_str_free(&LIBXML(error_buffer));
+	if (LIBXML(error_list)) {
+		zend_llist_destroy(LIBXML(error_list));
+		efree(LIBXML(error_list));
+	}
+	if (ZEND_FCC_INITIALIZED(LIBXML(entity_loader_callback))) {
+		zend_fcc_dtor(&LIBXML(entity_loader_callback));
+	}
+
+	zval_ptr_dtor(&LIBXML(stream_context));
+	ZVAL_COPY_VALUE(&LIBXML(stream_context), &saved->stream_context);
+	LIBXML(error_buffer) = saved->error_buffer;
+	LIBXML(error_list) = saved->error_list;
+	LIBXML(entity_loader_callback) = saved->entity_loader_callback;
+	LIBXML(entity_loader_disabled) = saved->entity_loader_disabled;
+	xmlSetStructuredErrorFunc(NULL, LIBXML(error_list) ? php_libxml_structured_error_handler : NULL);
+}
+
+static const php_request_state_ops php_libxml_state_ops = {
+	.name = "libxml",
+	/* scope: internal errors, the entity loader and the streams context are set and drained by one flow */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "libxml_use_internal_errors() and the collected errors, libxml_set_streams_context(), libxml_set_external_entity_loader()",
+	.size = sizeof(php_libxml_request_state),
+	.suspend = php_libxml_state_suspend,
+	.resume = php_libxml_state_resume,
+	.reset = php_libxml_request_reset,
+};
+
 static PHP_MINIT_FUNCTION(libxml)
 {
 	php_libxml_initialize();
@@ -1015,6 +1107,8 @@ static PHP_MINIT_FUNCTION(libxml)
 	}
 
 	php_libxml_register_image_svg_handler();
+
+	php_request_state_register(&php_libxml_state_ops);
 
 	return SUCCESS;
 }

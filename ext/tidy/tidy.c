@@ -17,6 +17,7 @@
 #endif
 
 #include "php.h"
+#include "main/php_main.h"
 #include "php_tidy.h"
 
 #ifdef HAVE_TIDY
@@ -135,6 +136,7 @@ static zend_result php_tidy_output_handler(void **nothing, php_output_context *o
 
 static PHP_MINIT_FUNCTION(tidy);
 static PHP_MSHUTDOWN_FUNCTION(tidy);
+static void php_tidy_request_reset(php_request_reset_phase phase, bool others_running);
 static PHP_RINIT_FUNCTION(tidy);
 static PHP_RSHUTDOWN_FUNCTION(tidy);
 static PHP_MINFO_FUNCTION(tidy);
@@ -856,8 +858,20 @@ static zend_result php_tidy_parse_string(PHPTidyObj *obj, const zend_string *str
 	return SUCCESS;
 }
 
+static void php_tidy_request_reset(php_request_reset_phase phase, bool others_running);
+
+static const php_request_state_ops php_tidy_state_ops = {
+	.name = "tidy",
+	/* scope: the ob_tidyhandler flag goes with the output buffer, which a flow owns */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the ob_tidyhandler flag (tidy.clean_output), a process wide setting put back when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = php_tidy_request_reset,
+};
+
 static PHP_MINIT_FUNCTION(tidy)
 {
+	php_request_state_register(&php_tidy_state_ops);
 	tidySetMallocCall(php_tidy_malloc);
 	tidySetReallocCall(php_tidy_realloc);
 	tidySetFreeCall(php_tidy_free);
@@ -897,6 +911,14 @@ static PHP_RINIT_FUNCTION(tidy)
 	php_tidy_clean_output_start(ZEND_STRL("ob_tidyhandler"));
 
 	return SUCCESS;
+}
+
+/* See php_request_state_reset(): ob_tidyhandler leaves the flag set, as RSHUTDOWN undoes it */
+static void php_tidy_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END && !others_running) {
+		TG(clean_output) = zend_ini_parse_bool(zend_ini_str(ZEND_STRL("tidy.clean_output"), /* orig */ true));
+	}
 }
 
 static PHP_RSHUTDOWN_FUNCTION(tidy)

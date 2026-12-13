@@ -105,6 +105,8 @@ typedef struct _php_basic_globals {
 
 	int umask;
 	zend_long unserialize_max_depth;
+	/* chdir() was called since the last request boundary */
+	bool cwd_changed;
 } php_basic_globals;
 
 #ifdef ZTS

@@ -399,6 +399,10 @@ static void _php_date_tzinfo_dtor(zval *zv) /* {{{ */
 	timelib_tzinfo_dtor(tzi);
 } /* }}} */
 
+/* what the script configured before its first request */
+ZEND_TLS bool date_boot_saved = false;
+ZEND_TLS char *date_boot_timezone;
+
 /* {{{ PHP_RINIT_FUNCTION */
 PHP_RINIT_FUNCTION(date)
 {
@@ -416,6 +420,13 @@ PHP_RINIT_FUNCTION(date)
 /* {{{ PHP_RSHUTDOWN_FUNCTION */
 PHP_RSHUTDOWN_FUNCTION(date)
 {
+	/* the script ended in the middle of a request */
+	if (date_boot_saved) {
+		if (date_boot_timezone) {
+			efree(date_boot_timezone);
+		}
+		date_boot_saved = false;
+	}
 	if (DATEG(timezone)) {
 		efree(DATEG(timezone));
 	}
@@ -447,6 +458,68 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(date)
 
 #define DATE_TIMEZONEDB      php_date_global_timezone_db ? php_date_global_timezone_db : timelib_builtin_db()
 
+/* See php_request_state_reset(). The timezone a script set before its first request
+ * is kept, one set by a request is undone. */
+typedef struct {
+	char *timezone;
+	timelib_error_container *last_errors;
+} php_date_request_state;
+
+static void php_date_state_suspend(void *state)
+{
+	php_date_request_state *saved = state;
+
+	saved->timezone = DATEG(timezone);
+	saved->last_errors = DATEG(last_errors);
+	/* a request starts with the timezone the script set while booting */
+	DATEG(timezone) = date_boot_saved && date_boot_timezone ? estrdup(date_boot_timezone) : NULL;
+	DATEG(last_errors) = NULL;
+}
+
+static void php_date_state_resume(const void *state)
+{
+	const php_date_request_state *saved = state;
+
+	if (DATEG(timezone)) {
+		efree(DATEG(timezone));
+	}
+	if (DATEG(last_errors)) {
+		timelib_error_container_dtor(DATEG(last_errors));
+	}
+	DATEG(timezone) = saved->timezone;
+	DATEG(last_errors) = saved->last_errors;
+}
+
+static void php_date_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		date_boot_timezone = DATEG(timezone) ? estrdup(DATEG(timezone)) : NULL;
+		date_boot_saved = true;
+	} else if (date_boot_saved) {
+		if (DATEG(timezone)) {
+			efree(DATEG(timezone));
+		}
+		DATEG(timezone) = date_boot_timezone;
+		date_boot_saved = false;
+	}
+
+	if (DATEG(last_errors)) {
+		timelib_error_container_dtor(DATEG(last_errors));
+		DATEG(last_errors) = NULL;
+	}
+}
+
+static const php_request_state_ops php_date_state_ops = {
+	.name = "date",
+	/* scope: the default timezone is a runtime ini-like override and getLastErrors() a last error: a flow sets and reads both */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the default timezone (date_default_timezone_set()), DateTime::getLastErrors()",
+	.size = sizeof(php_date_request_state),
+	.suspend = php_date_state_suspend,
+	.resume = php_date_state_resume,
+	.reset = php_date_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(date)
 {
@@ -459,6 +532,8 @@ PHP_MINIT_FUNCTION(date)
 	PHP_MINIT(date_time)(INIT_FUNC_ARGS_PASSTHRU);
 
 	DATEG(last_errors) = NULL;
+	php_request_state_register(&php_date_state_ops);
+
 	return SUCCESS;
 }
 /* }}} */

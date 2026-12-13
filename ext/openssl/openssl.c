@@ -24,6 +24,7 @@
 
 #include "php.h"
 #include "php_ini.h"
+#include "php_request_context.h"
 #include "php_openssl.h"
 #include "php_openssl_backend.h"
 #include "zend_exceptions.h"
@@ -754,9 +755,69 @@ PHP_INI_BEGIN()
 	PHP_INI_ENTRY("openssl.libctx", "custom", PHP_INI_PERDIR, OnUpdateLibCtx)
 PHP_INI_END()
 
+/* The errors openssl_error_string() reads are collected from the library's
+ * error queue into a ring in the module globals after each failing call; a
+ * request that waits (a handshake, a read) between a failure and the call that
+ * reads it must not find the errors of another request, and a worker keeps the
+ * ring from one request to the next. The library's own queue is empty between
+ * the calls: it is drained into the ring by php_openssl_store_errors(). */
+typedef struct {
+	struct php_openssl_errors *errors;
+	struct php_openssl_errors *errors_mark;
+} php_openssl_request_state;
+
+static void php_openssl_state_suspend(void *state)
+{
+	php_openssl_request_state *saved = state;
+
+	saved->errors = OPENSSL_G(errors);
+	saved->errors_mark = OPENSSL_G(errors_mark);
+	OPENSSL_G(errors) = NULL;
+	OPENSSL_G(errors_mark) = NULL;
+}
+
+static void php_openssl_state_resume(const void *state)
+{
+	const php_openssl_request_state *saved = state;
+
+	if (OPENSSL_G(errors)) {
+		pefree(OPENSSL_G(errors), 1);
+	}
+	if (OPENSSL_G(errors_mark)) {
+		pefree(OPENSSL_G(errors_mark), 1);
+	}
+	OPENSSL_G(errors) = saved->errors;
+	OPENSSL_G(errors_mark) = saved->errors_mark;
+}
+
+static void php_openssl_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (OPENSSL_G(errors)) {
+		OPENSSL_G(errors)->top = 0;
+		OPENSSL_G(errors)->bottom = 0;
+	}
+	if (OPENSSL_G(errors_mark)) {
+		pefree(OPENSSL_G(errors_mark), 1);
+		OPENSSL_G(errors_mark) = NULL;
+	}
+}
+
+static const php_request_state_ops php_openssl_state_ops = {
+	.name = "openssl",
+	/* scope: openssl_error_string() is the queue of the calls a flow made, like errno */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the errors openssl_error_string() returns, and the mark that restores them after a call that is not the script's",
+	.size = sizeof(php_openssl_request_state),
+	.suspend = php_openssl_state_suspend,
+	.resume = php_openssl_state_resume,
+	.reset = php_openssl_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(openssl)
 {
+	php_request_state_register(&php_openssl_state_ops);
+
 	php_openssl_exception_ce = register_class_Openssl_OpensslException(zend_ce_exception);
 
 	php_openssl_certificate_ce = register_class_OpenSSLCertificate();

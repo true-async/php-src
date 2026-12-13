@@ -22,6 +22,7 @@
 #endif
 
 #include "php.h"
+#include "main/php_main.h"
 
 #include "php_network.h"
 #include "ext/standard/file.h"
@@ -122,6 +123,33 @@ static PHP_MINIT_FUNCTION(sockets);
 static PHP_MSHUTDOWN_FUNCTION(sockets);
 static PHP_MINFO_FUNCTION(sockets);
 static PHP_RSHUTDOWN_FUNCTION(sockets);
+static void php_sockets_request_reset(php_request_reset_phase phase, bool others_running);
+
+/* socket_last_error() without a socket is the error of the last call, kept in
+ * the module globals: a request that waits between a failed call and the one
+ * that reads it must not find another request's error. The text buffer behind
+ * socket_strerror() is scratch, copied into the result at once. */
+static void php_sockets_state_suspend(void *state)
+{
+	*(int *) state = SOCKETS_G(last_error);
+	SOCKETS_G(last_error) = 0;
+}
+
+static void php_sockets_state_resume(const void *state)
+{
+	SOCKETS_G(last_error) = *(const int *) state;
+}
+
+static const php_request_state_ops php_sockets_state_ops = {
+	.name = "sockets",
+	/* scope: socket_last_error() is the result of the call a flow just made, like errno */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "socket_last_error() without a socket, and the error text buffer",
+	.size = sizeof(int),
+	.suspend = php_sockets_state_suspend,
+	.resume = php_sockets_state_resume,
+	.reset = php_sockets_request_reset,
+};
 
 /* Socket class */
 
@@ -821,6 +849,7 @@ static PHP_MINIT_FUNCTION(sockets)
 #if defined(COMPILE_DL_SOCKETS) && defined(ZTS)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+	php_request_state_register(&php_sockets_state_ops);
 
 	socket_ce = register_class_Socket();
 	socket_ce->create_object = socket_create_object;
@@ -870,6 +899,13 @@ static PHP_MINFO_FUNCTION(sockets)
 	php_info_print_table_end();
 }
 /* }}} */
+
+/* The end of a request: see php_request_state_reset() */
+static void php_sockets_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	/* what RSHUTDOWN does: the error and the text buffer of the request that ended */
+	PHP_RSHUTDOWN(sockets)(0, 0);
+}
 
 /* {{{ PHP_RSHUTDOWN_FUNCTION */
 static PHP_RSHUTDOWN_FUNCTION(sockets)

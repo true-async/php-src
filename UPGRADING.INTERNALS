@@ -238,6 +238,65 @@ PHP 8.6 INTERNALS UPGRADE NOTES
     *failed is true, the returned value must not be used and an exception may
     already be pending. Passing an IS_UNDEF zval is a caller error.
 
+- Request state (new, main/php_request_context.h, included by main/php_main.h):
+  . Everything a request keeps in the process (superglobals, headers, output
+    buffers, ini changes, error handlers, shutdown functions and what
+    extensions keep in their module globals) is described by one entry in a
+    registry. A SAPI that runs several requests in one process, or serves many
+    requests with one script, uses the registry to set a request aside and to
+    reset state between requests, without knowing what the state is. A SAPI
+    that does neither does not need to call anything.
+  . An extension registers an entry with php_request_state_register(ops) from
+    MINIT. php_request_state_ops has: name (the module's name, or a name
+    starting with it and a dot), description, size, suspend, resume, reset,
+    flags and scope. suspend(state) moves the running request's values into
+    state and leaves the module as a request that has done nothing yet would
+    find it; resume(state) drops what the module holds and takes over the
+    saved state. Both must be cheap and must not allocate persistent memory.
+    reset(phase, others_running) is the work RSHUTDOWN does for a request:
+    PHP_REQUEST_RESET_BASELINE records the state a script set up while
+    booting, PHP_REQUEST_RESET_END drops what a request changed; with
+    others_running true, other requests of the process are still in flight and
+    what they share must be left alone. State that is shared by the requests
+    of a process on purpose (opcache, persistent connections, $_ENV, the
+    locale) is registered with PHP_REQUEST_STATE_SHARED and has no size,
+    suspend or resume. scope is required: PHP_REQUEST_STATE_SCOPE_REQUEST for
+    state the whole request shares, PHP_REQUEST_STATE_SCOPE_CONTEXT for state
+    that one flow of execution owns. It is only reported, it changes no
+    behaviour, and an entry without it is an E_CORE_ERROR at startup.
+  . Registration order is the order of resume() and of the baseline reset;
+    suspend() and the end reset run in the opposite order. The engine
+    registers its own entries first (core.*, streams), extensions follow in
+    MINIT order. Register from MINIT only: a context is sized when it is
+    created, so a module registered later (dl()) is not isolated. Registering
+    the same ops twice is ignored. Boot state that an entry records in the
+    baseline reset must be thread local under ZTS.
+  . A SAPI creates one context per request that can be in flight, after
+    startup, with php_request_context_create(), and calls
+    php_request_context_suspend() / _resume() around the other work; under ZTS
+    a context is only suspended and resumed by the thread that created it.
+    php_request_context_set_idle(enter, leave) tells the engine what "no
+    request is running" means for the SAPI; enter runs at the end of every
+    suspend and leave at the start of every resume, and
+    php_request_context_enter_idle() / _leave_idle() run them by hand.
+    php_request_state_mark_baseline() and php_request_state_reset() are the
+    two halves of the reset that a worker script needs.
+  . main/php_worker.h has what a SAPI that serves many requests with one
+    script calls around a request: php_worker_boot_done() once after the
+    script has booted, then for each request php_worker_request_begin(),
+    php_worker_import_superglobals(), php_worker_request_complete() and
+    php_worker_request_end(others_running), php_worker_request_cleanup()
+    after the response is sent, or php_worker_request_abort() when the script
+    ends in the middle of a request. php_worker_take_exception(),
+    php_worker_report_late_exception(), php_worker_ran_out_of_memory() and
+    php_worker_counter (for a max_requests limit) cover the rest. It knows
+    nothing about FastCGI, fibers or a process manager.
+  . Debug builds print the loaded modules that have an RSHUTDOWN and no entry
+    at startup when PHP_REQUEST_STATE_AUDIT is set in the environment
+    (php_request_state_audit()). ext/zend_test has zend_test_request_state_*()
+    helpers; ext/zend_test/tests/request_state_conformance.phpt has a case for
+    every entry and fails for one without a case.
+
 ========================
 2. Build system changes
 ========================

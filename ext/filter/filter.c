@@ -20,6 +20,7 @@
 #endif
 
 #include "php_filter.h"
+#include "php_main.h"
 #include "main/php_variables.h"
 #include "ext/standard/info.h"
 
@@ -150,6 +151,39 @@ ZEND_TSRMLS_CACHE_UPDATE();
 }
 /* }}} */
 
+/* See php_request_state_reset(). The raw input of a request is kept for
+ * filter_input(). */
+/* the five copies of the request's input, which follow each other */
+static void php_filter_state_suspend(void *state)
+{
+	memcpy(state, &IF_G(post_array), 5 * sizeof(zval));
+	memset(&IF_G(post_array), 0, 5 * sizeof(zval));
+}
+
+static void php_filter_state_resume(const void *state)
+{
+	PHP_RSHUTDOWN(filter)(MODULE_PERSISTENT, 0);
+	memcpy(&IF_G(post_array), state, 5 * sizeof(zval));
+}
+
+static void php_filter_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_END) {
+		PHP_RSHUTDOWN(filter)(MODULE_PERSISTENT, 0);
+	}
+}
+
+static const php_request_state_ops php_filter_state_ops = {
+	.name = "filter",
+	/* scope: the raw input read by filter_input() is the input of the whole request */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the raw input kept for filter_input() and filter_input_array()",
+	.size = 5 * sizeof(zval),
+	.suspend = php_filter_state_suspend,
+	.resume = php_filter_state_resume,
+	.reset = php_filter_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(filter)
 {
@@ -163,6 +197,8 @@ PHP_MINIT_FUNCTION(filter)
 
 	php_filter_exception_ce = register_class_Filter_FilterException(zend_ce_exception);
 	php_filter_failed_exception_ce = register_class_Filter_FilterFailedException(php_filter_exception_ce);
+
+	php_request_state_register(&php_filter_state_ops);
 
 	return SUCCESS;
 }

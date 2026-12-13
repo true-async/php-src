@@ -22,6 +22,8 @@
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "php_test.h"
+#include "php_main.h"
+#include "php_output.h"
 #include "observer.h"
 #include "fiber.h"
 #include "iterators.h"
@@ -2271,6 +2273,8 @@ static void zend_test_rearm_interrupt_function(zend_execute_data *execute_data)
 
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("zend_test.register_system_entropy", "0", PHP_INI_SYSTEM, NULL)
+	/* register a request state entry that has no scope, to see it refused at startup */
+	PHP_INI_ENTRY("zend_test.register_entry_without_scope", "0", PHP_INI_SYSTEM, NULL)
 	STD_PHP_INI_BOOLEAN("zend_test.replace_zend_execute_ex", "0", PHP_INI_SYSTEM, OnUpdateBool, replace_zend_execute_ex, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.register_passes", "0", PHP_INI_SYSTEM, OnUpdateBool, register_passes, zend_zend_test_globals, zend_test_globals)
 	STD_PHP_INI_BOOLEAN("zend_test.rearm_vm_interrupt", "0", PHP_INI_SYSTEM, OnUpdateBool, rearm_vm_interrupt, zend_zend_test_globals, zend_test_globals)
@@ -2398,6 +2402,12 @@ static void register_dynamic_function_entries(int module_type) {
 	zend_register_functions(NULL, dynamic_function_entries, NULL, module_type);
 }
 
+static const php_request_state_ops zend_test_unscoped_state_ops = {
+	.name = "zend_test.unscoped",
+	.description = "an entry that does not say whose state it is",
+	.flags = PHP_REQUEST_STATE_SHARED,
+};
+
 PHP_MINIT_FUNCTION(zend_test)
 {
 	register_dynamic_function_entries(type);
@@ -2479,6 +2489,10 @@ PHP_MINIT_FUNCTION(zend_test)
 	// Loading via dl() not supported with the observer API
 	if (type != MODULE_TEMPORARY) {
 		REGISTER_INI_ENTRIES();
+
+		if (zend_ini_long(ZEND_STRL("zend_test.register_entry_without_scope"), 0)) {
+			php_request_state_register(&zend_test_unscoped_state_ops);
+		}
 		if (zend_ini_bool_literal("zend_test.register_system_entropy") &&
 			zend_add_system_entropy("zend_test", "test", ZEND_STRL("test entropy")) == FAILURE) {
 			php_error_docref(NULL, E_WARNING, "Failed to register system entropy");
@@ -2783,6 +2797,205 @@ static PHP_FUNCTION(zend_test_opcache_preloading)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	RETURN_BOOL(opcache_preloading());
+}
+
+static PHP_FUNCTION(zend_test_request_state_registry)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+	for (unsigned int i = 0; i < php_request_state_count(); i++) {
+		const php_request_state_ops *ops = php_request_state_get(i);
+		zval entry;
+
+		array_init(&entry);
+		add_assoc_string(&entry, "name", ops->name);
+		add_assoc_string(&entry, "description", ops->description ? ops->description : "");
+		add_assoc_string(&entry, "kind", (ops->flags & PHP_REQUEST_STATE_SHARED) ? "shared"
+			: (ops->suspend ? "isolated" : "reset"));
+		add_assoc_bool(&entry, "reset", ops->reset != NULL);
+		add_assoc_string(&entry, "scope", php_request_state_scope_name(ops->scope));
+		add_next_index_zval(return_value, &entry);
+	}
+}
+
+/* What a SAPI does between two requests, for the probe: a fresh output layer and a
+ * response with no headers (fpm_worker_enter_idle() and fpm_worker_leave_idle() do it
+ * for FPM) */
+static void zend_test_probe_free_header(void *header)
+{
+	efree(((sapi_header_struct *) header)->header);
+}
+
+static void zend_test_probe_idle_enter(void)
+{
+	php_output_activate();
+
+	SG(headers_sent) = 0;
+	SG(sapi_headers).mimetype = NULL;
+	SG(sapi_headers).http_status_line = NULL;
+	SG(sapi_headers).send_default_content_type = 1;
+	SG(sapi_headers).http_response_code = 0;
+	zend_llist_init(&SG(sapi_headers).headers, sizeof(sapi_header_struct), zend_test_probe_free_header, 0);
+}
+
+static void zend_test_probe_idle_leave(void)
+{
+	zend_try {
+		php_output_end_all();
+	} zend_end_try();
+	php_output_deactivate();
+
+	zend_llist_destroy(&SG(sapi_headers).headers);
+	if (SG(sapi_headers).mimetype) {
+		efree(SG(sapi_headers).mimetype);
+		SG(sapi_headers).mimetype = NULL;
+	}
+	if (SG(sapi_headers).http_status_line) {
+		efree(SG(sapi_headers).http_status_line);
+		SG(sapi_headers).http_status_line = NULL;
+	}
+}
+
+/* The start and the end of a request, as a SAPI that serves several requests with one
+ * script does them (see fpm_worker.c): the state the script has when the first one starts is
+ * what every request starts from, and what a request ends with is put back to it */
+static void zend_test_probe_begin(void)
+{
+	php_worker_request_begin();
+}
+
+static void zend_test_probe_end(bool others_running)
+{
+	php_worker_request_end(others_running);
+	php_worker_request_cleanup();
+}
+
+static void zend_test_probe_call(zend_fcall_info *fci, zend_fcall_info_cache *fcc, zval *results)
+{
+	zval retval;
+
+	ZVAL_UNDEF(&retval);
+	fci->retval = &retval;
+	if (!EG(exception) && zend_call_function(fci, fcc) == SUCCESS && !Z_ISUNDEF(retval)) {
+		add_next_index_zval(results, &retval);
+	} else {
+		add_next_index_null(results);
+	}
+}
+
+static PHP_FUNCTION(zend_test_request_context_probe)
+{
+	zend_fcall_info fci[3];
+	zend_fcall_info_cache fcc[3];
+	php_request_context *ctx;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3)
+		Z_PARAM_FUNC(fci[0], fcc[0])
+		Z_PARAM_FUNC(fci[1], fcc[1])
+		Z_PARAM_FUNC(fci[2], fcc[2])
+	ZEND_PARSE_PARAMETERS_END();
+
+	array_init(return_value);
+	ctx = php_request_context_create();
+	php_request_context_set_idle(zend_test_probe_idle_enter, zend_test_probe_idle_leave);
+
+	php_worker_boot_done();
+	zend_test_probe_begin();
+	zend_test_probe_call(&fci[0], &fcc[0], return_value);
+
+	php_request_context_suspend(ctx);
+	zend_test_probe_begin();
+	zend_test_probe_call(&fci[1], &fcc[1], return_value);
+	zend_test_probe_end(true);
+	php_request_context_resume(ctx);
+
+	zend_test_probe_call(&fci[2], &fcc[2], return_value);
+	zend_test_probe_end(false);
+
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_destroy(ctx);
+}
+
+static int zend_test_idle_enter_count;
+static int zend_test_idle_leave_count;
+
+static void zend_test_idle_count_enter(void)
+{
+	zend_test_idle_enter_count++;
+}
+
+static void zend_test_idle_count_leave(void)
+{
+	zend_test_idle_leave_count++;
+}
+
+/* php_request_context_enter_idle() and leave_idle() run the hooks of set_idle() by hand, are
+ * no-ops while none is set, and suspend() and resume() go through them */
+static PHP_FUNCTION(zend_test_request_idle_pair)
+{
+	php_request_context *ctx;
+	zval manual, suspended, unset;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+
+	/* no hooks: nothing happens */
+	zend_test_idle_enter_count = zend_test_idle_leave_count = 0;
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_enter_idle();
+	php_request_context_leave_idle();
+	array_init(&unset);
+	add_next_index_long(&unset, zend_test_idle_enter_count);
+	add_next_index_long(&unset, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "unset", &unset);
+
+	/* by hand */
+	php_request_context_set_idle(zend_test_idle_count_enter, zend_test_idle_count_leave);
+	php_request_context_enter_idle();
+	php_request_context_enter_idle();
+	php_request_context_leave_idle();
+	array_init(&manual);
+	add_next_index_long(&manual, zend_test_idle_enter_count);
+	add_next_index_long(&manual, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "manual", &manual);
+
+	/* suspend and resume */
+	zend_test_idle_enter_count = zend_test_idle_leave_count = 0;
+	ctx = php_request_context_create();
+	php_worker_boot_done();
+	zend_test_probe_begin();
+	php_request_context_suspend(ctx);
+	php_request_context_resume(ctx);
+	zend_test_probe_end(false);
+	array_init(&suspended);
+	add_next_index_long(&suspended, zend_test_idle_enter_count);
+	add_next_index_long(&suspended, zend_test_idle_leave_count);
+	add_assoc_zval(return_value, "suspend_resume", &suspended);
+
+	php_request_context_set_idle(NULL, NULL);
+	php_request_context_destroy(ctx);
+}
+
+static PHP_FUNCTION(zend_test_release_superglobals)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	RETURN_BOOL(php_worker_release_superglobals());
+}
+
+static void zend_test_audit_collect(const char *module, void *arg)
+{
+	add_next_index_string((zval *) arg, module);
+}
+
+static PHP_FUNCTION(zend_test_request_state_audit)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+
+	array_init(return_value);
+	php_request_state_audit(zend_test_audit_collect, return_value);
 }
 
 static PHP_FUNCTION(zend_test_gh19792)

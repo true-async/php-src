@@ -37,6 +37,26 @@ PHP_MINIT_FUNCTION(syslog)
 }
 /* }}} */
 
+ZEND_TLS bool syslog_boot_called_openlog;
+
+/* See php_request_state_reset(): openlog() of a request does not outlive it */
+void php_syslog_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		syslog_boot_called_openlog = PG(have_called_openlog);
+		return;
+	}
+	if (!syslog_boot_called_openlog) {
+		if (PG(have_called_openlog)) {
+			php_closelog();
+		}
+		if (BG(syslog_device)) {
+			free(BG(syslog_device));
+			BG(syslog_device) = NULL;
+		}
+	}
+}
+
 PHP_RSHUTDOWN_FUNCTION(syslog)
 {
 	if (PG(have_called_openlog)) {

@@ -541,9 +541,12 @@ PHP_MINFO_FUNCTION(spl)
 }
 /* }}} */
 
+static const php_request_state_ops spl_state_ops;
+
 /* {{{ PHP_MINIT_FUNCTION(spl) */
 PHP_MINIT_FUNCTION(spl)
 {
+	php_request_state_register(&spl_state_ops);
 	PHP_MINIT(spl_exceptions)(INIT_FUNC_ARGS_PASSTHRU);
 	PHP_MINIT(spl_iterators)(INIT_FUNC_ARGS_PASSTHRU);
 	PHP_MINIT(spl_array)(INIT_FUNC_ARGS_PASSTHRU);
@@ -557,6 +560,71 @@ PHP_MINIT_FUNCTION(spl)
 	return SUCCESS;
 }
 /* }}} */
+
+ZEND_TLS zend_autoload_snapshot *spl_boot_autoloaders = NULL;
+ZEND_TLS zend_string *spl_boot_autoload_extensions = NULL;
+
+/* See php_request_state_ops: the loaders a request registered and the
+ * extensions it set are its own while it waits. A new request starts from the
+ * ones the script had registered before its first request. */
+typedef struct {
+	zend_autoload_snapshot *loaders;
+	zend_string *extensions;
+} spl_request_state;
+
+static void spl_state_suspend(void *state)
+{
+	spl_request_state *saved = state;
+
+	saved->loaders = zend_autoload_snapshot_swap(zend_autoload_snapshot_dup(spl_boot_autoloaders));
+	saved->extensions = spl_autoload_extensions;
+	spl_autoload_extensions = spl_boot_autoload_extensions ? zend_string_copy(spl_boot_autoload_extensions) : NULL;
+}
+
+static void spl_state_resume(const void *state)
+{
+	const spl_request_state *saved = state;
+
+	zend_autoload_snapshot_free(zend_autoload_snapshot_swap(saved->loaders));
+	if (spl_autoload_extensions) {
+		zend_string_release_ex(spl_autoload_extensions, 0);
+	}
+	spl_autoload_extensions = saved->extensions;
+}
+
+/* See php_request_state_reset() */
+static void spl_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		zend_autoload_snapshot_free(spl_boot_autoloaders);
+		spl_boot_autoloaders = zend_autoload_snapshot_create();
+		if (spl_boot_autoload_extensions) {
+			zend_string_release(spl_boot_autoload_extensions);
+		}
+		spl_boot_autoload_extensions = spl_autoload_extensions ? zend_string_copy(spl_autoload_extensions) : NULL;
+		return;
+	}
+	/* loaders a request registered or removed */
+	zend_autoload_snapshot_restore(spl_boot_autoloaders);
+	spl_boot_autoloaders = NULL;
+	if (spl_autoload_extensions) {
+		zend_string_release_ex(spl_autoload_extensions, 0);
+	}
+	spl_autoload_extensions = spl_boot_autoload_extensions;
+	spl_boot_autoload_extensions = NULL;
+	spl_object_storage_reset_get_hash_depth();
+}
+
+static const php_request_state_ops spl_state_ops = {
+	.name = "spl",
+	/* scope: autoloaders are one chain for the request */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "autoloaders (spl_autoload_register()) and spl_autoload_extensions()",
+	.size = sizeof(spl_request_state),
+	.suspend = spl_state_suspend,
+	.resume = spl_state_resume,
+	.reset = spl_request_reset,
+};
 
 PHP_RINIT_FUNCTION(spl) /* {{{ */
 {

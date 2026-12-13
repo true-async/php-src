@@ -21,6 +21,7 @@
 #include <signal.h>
 
 #include "php.h"
+#include "php_main.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "php_mysqli.h"
@@ -472,9 +473,85 @@ static PHP_GINIT_FUNCTION(mysqli)
 /* }}} */
 
 /* {{{ PHP_MINIT_FUNCTION */
+
+/* What a request keeps in the module globals between two calls: the report
+ * mode of mysqli_report() and the last connect error, which mysqli_connect_errno()
+ * and mysqli_connect_error() read after a connection attempt that waits for the
+ * server. Another request must not change the first one's mode or answer in its
+ * place, and RINIT/RSHUTDOWN, which started them from the defaults, do not run
+ * for each request of a worker. What the script set with mysqli_report() while
+ * booting is what every request starts with. */
+typedef struct {
+	char *error_msg;
+	zend_long error_no;
+	zend_long report_mode;
+} php_mysqli_request_state;
+
+ZEND_TLS bool php_mysqli_boot_saved = false;
+ZEND_TLS zend_long php_mysqli_boot_report_mode;
+
+static zend_long php_mysqli_start_report_mode(void)
+{
+	return php_mysqli_boot_saved ? php_mysqli_boot_report_mode : (MYSQLI_REPORT_ERROR|MYSQLI_REPORT_STRICT);
+}
+
+static void php_mysqli_state_suspend(void *state)
+{
+	php_mysqli_request_state *saved = state;
+
+	saved->error_msg = MyG(error_msg);
+	saved->error_no = MyG(error_no);
+	saved->report_mode = MyG(report_mode);
+	MyG(error_msg) = NULL;
+	MyG(error_no) = 0;
+	MyG(report_mode) = php_mysqli_start_report_mode();
+}
+
+static void php_mysqli_state_resume(const void *state)
+{
+	const php_mysqli_request_state *saved = state;
+
+	if (MyG(error_msg)) {
+		efree(MyG(error_msg));
+	}
+	MyG(error_msg) = saved->error_msg;
+	MyG(error_no) = saved->error_no;
+	MyG(report_mode) = saved->report_mode;
+}
+
+static void php_mysqli_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		/* the script's own setting; a baseline taken while requests are set aside would hold a request's */
+		if (!others_running) {
+			php_mysqli_boot_saved = true;
+			php_mysqli_boot_report_mode = MyG(report_mode);
+		}
+		return;
+	}
+	if (MyG(error_msg)) {
+		efree(MyG(error_msg));
+		MyG(error_msg) = NULL;
+	}
+	MyG(error_no) = 0;
+	MyG(report_mode) = php_mysqli_start_report_mode();
+}
+
+static const php_request_state_ops php_mysqli_state_ops = {
+	.name = "mysqli",
+	/* scope: mysqli_report() mode and the last connect error are set and read by one flow */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "mysqli_report() mode and the last connect error",
+	.size = sizeof(php_mysqli_request_state),
+	.suspend = php_mysqli_state_suspend,
+	.resume = php_mysqli_state_resume,
+	.reset = php_mysqli_request_reset,
+};
+
 PHP_MINIT_FUNCTION(mysqli)
 {
 	REGISTER_INI_ENTRIES();
+	php_request_state_register(&php_mysqli_state_ops);
 
 	memcpy(&mysqli_object_handlers, &std_object_handlers, sizeof(zend_object_handlers));
 	mysqli_object_handlers.offset = offsetof(mysqli_object, zo);

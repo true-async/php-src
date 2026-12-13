@@ -32,6 +32,7 @@
 #include "SAPI.h"
 #include "zend_stack.h"
 #include "php_output.h"
+#include "php_main.h"
 
 # include "Zend/zend_async_API.h"
 static void php_output_async_init(void);
@@ -188,6 +189,37 @@ PHPAPI void php_output_shutdown(void)
 	zend_hash_destroy(&php_output_handler_reverse_conflicts);
 }
 /* }}} */
+
+/* The output layer's own entry in the request state registry (core.output): the
+ * whole of OG() moves with a request that is set aside. */
+static zend_output_globals *php_output_state_globals(void)
+{
+#ifdef ZTS
+	return TSRMG_BULK_STATIC(output_globals_id, zend_output_globals*);
+#else
+	return &output_globals;
+#endif
+}
+
+static void php_output_state_suspend(void *state)
+{
+	*(zend_output_globals *) state = *php_output_state_globals();
+}
+
+static void php_output_state_resume(const void *state)
+{
+	*php_output_state_globals() = *(const zend_output_globals *) state;
+}
+
+const php_request_state_ops php_output_state_ops = {
+	.name = "core.output",
+	/* scope: the output buffer stack is what one flow builds up and could own separately */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "output buffers and handlers, implicit flush, the position output started at",
+	.size = sizeof(zend_output_globals),
+	.suspend = php_output_state_suspend,
+	.resume = php_output_state_resume,
+};
 
 /* {{{ SUCCESS|FAILURE php_output_activate(void)
  * Reset output globals and set up the output handler stack */

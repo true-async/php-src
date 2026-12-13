@@ -83,6 +83,22 @@ ZEND_API zend_result zend_alter_ini_entry_ex(zend_string *name, zend_string *new
 ZEND_API zend_result zend_alter_ini_entry_chars(zend_string *name, const char *value, size_t value_length, int modify_type, int stage);
 ZEND_API zend_result zend_alter_ini_entry_chars_ex(zend_string *name, const char *value, size_t value_length, int modify_type, int stage, bool force_change);
 ZEND_API zend_result zend_restore_ini_entry(zend_string *name, int stage);
+
+/* A record of the directives that were changed when it was taken, with their
+ * values, so a long-lived process can put the configuration back between two
+ * requests of its own. See zend_ini_snapshot_restore(). */
+typedef struct _zend_ini_snapshot zend_ini_snapshot;
+
+ZEND_API zend_ini_snapshot *zend_ini_snapshot_create(void);
+/* Undoes every change made since the snapshot, whether it came from ini_set(),
+ * ini_restore(), .user.ini or a [HOST=] or [PATH=] section, and brings back a
+ * directive that was changed at snapshot time and restored since. Changes that
+ * existed when the snapshot was taken stay. */
+ZEND_API void zend_ini_snapshot_restore(const zend_ini_snapshot *snapshot);
+ZEND_API void zend_ini_snapshot_free(zend_ini_snapshot *snapshot);
+/* Whether the directive still has the value the snapshot recorded for it. A
+ * directive the snapshot does not know is unchanged when it was never modified. */
+ZEND_API bool zend_ini_snapshot_is_unchanged(const zend_ini_snapshot *snapshot, const zend_string *name, const zend_ini_entry *entry);
 ZEND_API void display_ini_entries(zend_module_entry *module);
 
 ZEND_API zend_long zend_ini_long(const char *name, size_t name_length, bool orig);

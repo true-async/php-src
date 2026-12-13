@@ -438,6 +438,109 @@ ZEND_API zend_result zend_restore_ini_entry(zend_string *name, int stage) /* {{{
 }
 /* }}} */
 
+struct _zend_ini_snapshot {
+	/* directive name => value when the snapshot was taken, or NULL when it had none */
+	HashTable before;
+};
+
+static void zend_ini_snapshot_value_dtor(zval *value)
+{
+	if (Z_TYPE_P(value) == IS_STRING) {
+		zend_string_release(Z_STR_P(value));
+	}
+}
+
+ZEND_API zend_ini_snapshot *zend_ini_snapshot_create(void)
+{
+	zend_ini_snapshot *snapshot = emalloc(sizeof(zend_ini_snapshot));
+	zend_string *name;
+	zend_ini_entry *entry;
+
+	zend_hash_init(&snapshot->before, 0, NULL, zend_ini_snapshot_value_dtor, 0);
+
+	if (!EG(modified_ini_directives)) {
+		return snapshot;
+	}
+
+	ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name, entry) {
+		zval value;
+
+		if (entry->value) {
+			ZVAL_STR_COPY(&value, entry->value);
+		} else {
+			ZVAL_NULL(&value);
+		}
+		zend_hash_add_new(&snapshot->before, name, &value);
+	} ZEND_HASH_FOREACH_END();
+
+	return snapshot;
+}
+
+static bool zend_ini_snapshot_value_is_unchanged(const zval *before, const zend_ini_entry *entry)
+{
+	if (Z_TYPE_P(before) != IS_STRING) {
+		return !entry->value;
+	}
+
+	return entry->value && zend_string_equals(Z_STR_P(before), entry->value);
+}
+
+ZEND_API void zend_ini_snapshot_restore(const zend_ini_snapshot *snapshot)
+{
+	HashTable changed;
+	zend_string *name;
+	zend_ini_entry *entry;
+	zval *before;
+
+	/* restoring changes the table of modified directives, so collect first */
+	zend_hash_init(&changed, 0, NULL, NULL, 0);
+
+	if (EG(modified_ini_directives)) {
+		ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(EG(modified_ini_directives), name, entry) {
+			if (!zend_hash_exists(&snapshot->before, name)) {
+				zend_hash_add_empty_element(&changed, name);
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+
+	/* what was changed at snapshot time, which ini_restore() may have undone */
+	ZEND_HASH_MAP_FOREACH_STR_KEY_VAL(&snapshot->before, name, before) {
+		entry = zend_hash_find_ptr(EG(ini_directives), name);
+		if (entry && !zend_ini_snapshot_value_is_unchanged(before, entry)) {
+			zend_hash_add_empty_element(&changed, name);
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	ZEND_HASH_MAP_FOREACH_STR_KEY(&changed, name) {
+		before = zend_hash_find(&snapshot->before, name);
+
+		/* the deactivate stage allows to loosen open_basedir again */
+		zend_try {
+			if (before && Z_TYPE_P(before) == IS_STRING) {
+				zend_alter_ini_entry_ex(name, Z_STR_P(before), ZEND_INI_SYSTEM,
+					ZEND_INI_STAGE_DEACTIVATE, /* force_change */ true);
+			} else {
+				zend_restore_ini_entry(name, ZEND_INI_STAGE_DEACTIVATE);
+			}
+		} zend_end_try();
+	} ZEND_HASH_FOREACH_END();
+
+	zend_hash_destroy(&changed);
+}
+
+ZEND_API bool zend_ini_snapshot_is_unchanged(const zend_ini_snapshot *snapshot, const zend_string *name, const zend_ini_entry *entry)
+{
+	const zval *before = zend_hash_find(&snapshot->before, (zend_string *) name);
+
+	return before && zend_ini_snapshot_value_is_unchanged(before, entry);
+}
+
+ZEND_API void zend_ini_snapshot_free(zend_ini_snapshot *snapshot)
+{
+	zend_hash_destroy(&snapshot->before);
+	efree(snapshot);
+}
+
 ZEND_API zend_result zend_ini_register_displayer(const char *name, uint32_t name_length, void (*displayer)(zend_ini_entry *ini_entry, int type)) /* {{{ */
 {
 	zend_ini_entry *ini_entry;

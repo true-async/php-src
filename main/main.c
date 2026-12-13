@@ -93,7 +93,6 @@
 /* }}} */
 
 PHPAPI int (*php_register_internal_extensions_func)(void) = php_register_internal_extensions;
-
 #ifndef ZTS
 php_core_globals core_globals;
 #else
@@ -2352,6 +2351,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	/* initialize stream wrappers registry
 	 * (this uses configuration parameters from php.ini)
 	 */
+	php_request_context_startup();
 	php_init_stream_wrappers(module_number);
 
 	zuv.html_errors = 1;
@@ -2387,6 +2387,10 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	zend_startup_extensions();
 
 	zend_collect_module_handlers();
+
+#if ZEND_DEBUG
+	php_request_state_audit_at_startup();
+#endif
 
 	/* register additional functions */
 	if (sapi_module.additional_functions) {
@@ -2520,6 +2524,7 @@ int php_module_shutdown_wrapper(sapi_module_struct *sapi_globals)
 /* {{{ php_module_shutdown */
 void php_module_shutdown(void)
 {
+	php_request_context_shutdown();
 	int module_number=0;
 
 	module_shutdown = true;

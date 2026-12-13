@@ -17,6 +17,7 @@
 #endif
 
 #include "php.h"
+#include "php_request_context.h"
 #include <unistd.h>
 #include "ext/standard/info.h"
 #include "php_posix.h"
@@ -74,10 +75,41 @@ static PHP_GINIT_FUNCTION(posix) /* {{{ */
 }
 /* }}} */
 
+/* posix_get_last_error() is the result of the call a request just made: a
+ * request that waits between the two must not find another request's error, and
+ * a worker does not run RSHUTDOWN for each request. */
+static void php_posix_state_suspend(void *state)
+{
+	*(int *) state = POSIX_G(last_error);
+	POSIX_G(last_error) = 0;
+}
+
+static void php_posix_state_resume(const void *state)
+{
+	POSIX_G(last_error) = *(const int *) state;
+}
+
+static void php_posix_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	POSIX_G(last_error) = 0;
+}
+
+static const php_request_state_ops php_posix_state_ops = {
+	.name = "posix",
+	/* scope: the error of the call a flow just made, like errno */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "posix_get_last_error() and posix_strerror(posix_get_last_error())",
+	.size = sizeof(int),
+	.suspend = php_posix_state_suspend,
+	.resume = php_posix_state_resume,
+	.reset = php_posix_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION(posix) */
 static PHP_MINIT_FUNCTION(posix)
 {
 	register_posix_symbols(module_number);
+	php_request_state_register(&php_posix_state_ops);
 
 	return SUCCESS;
 }

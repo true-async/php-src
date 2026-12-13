@@ -70,6 +70,23 @@ static void php_set_default_dir(zend_resource *res)
 	DIRG(default_dir) = res;
 }
 
+/* See php_request_state_reset(): the handle opendir() left as the default one is closed */
+PHPAPI void php_dir_request_reset(void)
+{
+	if (DIRG(default_dir)) {
+		php_set_default_dir(NULL);
+	}
+}
+
+/* The default directory handle, taken out for a request that is set aside */
+PHPAPI zend_resource *php_dir_swap_default_dir(zend_resource *res)
+{
+	zend_resource *previous = DIRG(default_dir);
+
+	DIRG(default_dir) = res;
+	return previous;
+}
+
 PHP_RINIT_FUNCTION(dir)
 {
 	DIRG(default_dir) = NULL;
@@ -361,6 +378,8 @@ PHP_FUNCTION(chdir)
 		php_error_docref(NULL, E_WARNING, "%s (errno %d)", strerror(errno), errno);
 		RETURN_FALSE;
 	}
+
+	BG(cwd_changed) = true;
 
 	if (BG(CurrentStatFile) && !IS_ABSOLUTE_PATH(ZSTR_VAL(BG(CurrentStatFile)), ZSTR_LEN(BG(CurrentStatFile)))) {
 		zend_string_release(BG(CurrentStatFile));

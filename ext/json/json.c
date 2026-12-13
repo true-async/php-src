@@ -18,6 +18,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 #include "ext/standard/info.h"
 #include "zend_smart_str.h"
 #include "php_json.h"
@@ -39,6 +40,34 @@ static int php_json_implement_json_serializable(zend_class_entry *interface, zen
 	return SUCCESS;
 }
 
+/* See php_request_state_reset(). */
+static void php_json_state_suspend(void *state)
+{
+	memcpy(state, &JSON_G(error_details), sizeof(php_json_error_details));
+	php_json_error_details_clear(&JSON_G(error_details));
+}
+
+static void php_json_state_resume(const void *state)
+{
+	memcpy(&JSON_G(error_details), state, sizeof(php_json_error_details));
+}
+
+static void php_json_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	php_json_error_details_clear(&JSON_G(error_details));
+}
+
+static const php_request_state_ops php_json_state_ops = {
+	.name = "json",
+	/* scope: json_last_error() is the error of the call a flow just made */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "json_last_error(), json_last_error_msg()",
+	.size = sizeof(php_json_error_details),
+	.suspend = php_json_state_suspend,
+	.resume = php_json_state_resume,
+	.reset = php_json_request_reset,
+};
+
 /* {{{ MINIT */
 static PHP_MINIT_FUNCTION(json)
 {
@@ -48,6 +77,8 @@ static PHP_MINIT_FUNCTION(json)
 	php_json_exception_ce = register_class_JsonException(zend_ce_exception);
 
 	register_json_symbols(module_number);
+
+	php_request_state_register(&php_json_state_ops);
 
 	return SUCCESS;
 }

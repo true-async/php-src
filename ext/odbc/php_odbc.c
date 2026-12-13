@@ -22,6 +22,7 @@
 
 #include "php.h"
 #include "php_globals.h"
+#include "php_request_context.h"
 
 #include "ext/standard/info.h"
 #include "Zend/zend_interfaces.h"
@@ -479,6 +480,61 @@ static PHP_GSHUTDOWN_FUNCTION(odbc)
 	zend_hash_destroy(&odbc_globals->connections);
 }
 
+/* What a request keeps in the module globals between two calls: the error of
+ * the last call (odbc_error(), odbc_errormsg()) and the table that makes
+ * odbc_connect() with the same arguments return one link per request. Another
+ * request must neither read the error of this one nor be handed its link, so
+ * both are switched. The driver calls themselves block the child, and a
+ * persistent connection is one handle for every request that asks for it: two
+ * requests in flight can still use it one after the other. */
+typedef struct {
+	char laststate[6];
+	char lasterrormsg[SQL_MAX_MESSAGE_LENGTH];
+	HashTable connections;
+} php_odbc_request_state;
+
+static void php_odbc_state_suspend(void *state)
+{
+	php_odbc_request_state *saved = state;
+
+	memcpy(saved->laststate, ODBCG(laststate), sizeof(saved->laststate));
+	memcpy(saved->lasterrormsg, ODBCG(lasterrormsg), sizeof(saved->lasterrormsg));
+	saved->connections = ODBCG(connections);
+
+	memset(ODBCG(laststate), '\0', sizeof(ODBCG(laststate)));
+	memset(ODBCG(lasterrormsg), '\0', sizeof(ODBCG(lasterrormsg)));
+	zend_hash_init(&ODBCG(connections), 0, NULL, NULL, true);
+	GC_MAKE_PERSISTENT_LOCAL(&ODBCG(connections));
+}
+
+static void php_odbc_state_resume(const void *state)
+{
+	const php_odbc_request_state *saved = state;
+
+	memcpy(ODBCG(laststate), saved->laststate, sizeof(ODBCG(laststate)));
+	memcpy(ODBCG(lasterrormsg), saved->lasterrormsg, sizeof(ODBCG(lasterrormsg)));
+	zend_hash_destroy(&ODBCG(connections));
+	ODBCG(connections) = saved->connections;
+}
+
+/* RINIT(odbc) clears the last error: a worker does not run it for each request */
+static void php_odbc_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	memset(ODBCG(laststate), '\0', sizeof(ODBCG(laststate)));
+	memset(ODBCG(lasterrormsg), '\0', sizeof(ODBCG(lasterrormsg)));
+}
+
+static const php_request_state_ops php_odbc_state_ops = {
+	.name = "odbc",
+	/* scope: odbc_error() is the result of the call a flow just made; the link table belongs to the request but is switched with it */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "odbc_error() and odbc_errormsg(), and the links odbc_connect() hands out again within a request",
+	.size = sizeof(php_odbc_request_state),
+	.suspend = php_odbc_state_suspend,
+	.resume = php_odbc_state_resume,
+	.reset = php_odbc_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(odbc)
 {
@@ -488,6 +544,7 @@ PHP_MINIT_FUNCTION(odbc)
 #endif
 
 	REGISTER_INI_ENTRIES();
+	php_request_state_register(&php_odbc_state_ops);
 	le_pconn = zend_register_list_destructors_ex(NULL, _close_odbc_pconn, "odbc link persistent", module_number);
 	odbc_module_entry.type = type;
 

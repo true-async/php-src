@@ -17,6 +17,7 @@
 #endif
 
 #include "php.h"
+#include "php_main.h"
 
 #ifdef HAVE_LIBINTL
 
@@ -28,11 +29,44 @@
 
 #include <libintl.h>
 
+ZEND_TLS char *gettext_boot_domain = NULL;
+
+/* See php_request_state_reset(): the text domain a request selected is dropped */
+static void php_gettext_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (others_running) {
+		return;
+	}
+
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		char *current = textdomain(NULL);
+		free(gettext_boot_domain);
+		gettext_boot_domain = current ? strdup(current) : NULL;
+	} else if (gettext_boot_domain) {
+		textdomain(gettext_boot_domain);
+	}
+}
+
+static const php_request_state_ops php_gettext_state_ops = {
+	.name = "gettext",
+	/* scope: the text domain is a process wide libc setting, chosen for the request */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the text domain (textdomain()), a process wide setting put back when the last request in flight ends",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = php_gettext_request_reset,
+};
+
+static PHP_MINIT_FUNCTION(php_gettext)
+{
+	php_request_state_register(&php_gettext_state_ops);
+	return SUCCESS;
+}
+
 zend_module_entry php_gettext_module_entry = {
 	STANDARD_MODULE_HEADER,
 	"gettext",
 	ext_functions,
-	NULL,
+	PHP_MINIT(php_gettext),
 	NULL,
 	NULL,
 	NULL,

@@ -19,6 +19,7 @@
 # define _GNU_SOURCE
 #endif
 #include "php.h"
+#include "php_main.h"
 #include "php_globals.h"
 #include "php_memory_streams.h"
 #include "php_network.h"
@@ -2862,6 +2863,92 @@ static void stream_resource_persistent_dtor(zend_resource *rsrc)
 	FG(pclose_ret) = php_stream_free(stream, PHP_STREAM_FREE_CLOSE | PHP_STREAM_FREE_RSRC_DTOR);
 }
 
+/* what the worker script registered before its first request, see
+ * php_request_state_reset() */
+ZEND_TLS HashTable *boot_stream_wrappers = NULL;
+ZEND_TLS HashTable *boot_stream_filters = NULL;
+
+static void php_streams_free_boot_hashes(void)
+{
+	if (boot_stream_wrappers) {
+		zend_array_destroy(boot_stream_wrappers);
+		boot_stream_wrappers = NULL;
+	}
+	if (boot_stream_filters) {
+		zend_array_destroy(boot_stream_filters);
+		boot_stream_filters = NULL;
+	}
+}
+
+/* Wrappers and filters registered by a request, and the errors it stored, are
+ * dropped; the ones the script registered while booting stay. */
+static void php_streams_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		php_streams_free_boot_hashes();
+		if (FG(stream_wrappers)) {
+			boot_stream_wrappers = zend_array_dup(FG(stream_wrappers));
+		}
+		if (FG(stream_filters)) {
+			boot_stream_filters = zend_array_dup(FG(stream_filters));
+		}
+		return;
+	}
+
+	php_shutdown_stream_hashes();
+
+	/* the saved copies become the request-scoped tables again */
+	FG(stream_wrappers) = boot_stream_wrappers;
+	FG(stream_filters) = boot_stream_filters;
+	boot_stream_wrappers = NULL;
+	boot_stream_filters = NULL;
+}
+
+/* See php_request_state_ops: the wrappers and filters a request registered are
+ * its own while it waits. A new request starts from the ones the script had
+ * registered before its first request. */
+typedef struct {
+	HashTable *wrappers;
+	HashTable *filters;
+} php_streams_request_state;
+
+static void php_streams_state_suspend(void *state)
+{
+	php_streams_request_state *saved = state;
+
+	saved->wrappers = FG(stream_wrappers);
+	saved->filters = FG(stream_filters);
+	FG(stream_wrappers) = boot_stream_wrappers ? zend_array_dup(boot_stream_wrappers) : NULL;
+	FG(stream_filters) = boot_stream_filters ? zend_array_dup(boot_stream_filters) : NULL;
+}
+
+static void php_streams_state_resume(const void *state)
+{
+	const php_streams_request_state *saved = state;
+
+	if (FG(stream_wrappers)) {
+		zend_hash_destroy(FG(stream_wrappers));
+		efree(FG(stream_wrappers));
+	}
+	if (FG(stream_filters)) {
+		zend_hash_destroy(FG(stream_filters));
+		efree(FG(stream_filters));
+	}
+	FG(stream_wrappers) = saved->wrappers;
+	FG(stream_filters) = saved->filters;
+}
+
+static const php_request_state_ops php_streams_state_ops = {
+	.name = "streams",
+	/* scope: wrappers and filters are registered for the request and used by every flow */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "stream wrappers and filters registered with stream_wrapper_register() and stream_filter_register()",
+	.size = sizeof(php_streams_request_state),
+	.suspend = php_streams_state_suspend,
+	.resume = php_streams_state_resume,
+	.reset = php_streams_request_reset,
+};
+
 void php_shutdown_stream_hashes(void)
 {
 	FG(user_stream_current_filename) = NULL;
@@ -2895,6 +2982,8 @@ void php_init_stream_wrappers(int module_number)
 
 	/* Filters are cleaned up by the streams they're attached to */
 	le_stream_filter = zend_register_list_destructors_ex(NULL, NULL, "stream filter", module_number);
+
+	php_request_state_register(&php_streams_state_ops);
 
 	zend_hash_init(&url_stream_wrappers_hash, 8, NULL, NULL, 1);
 	zend_hash_init(php_get_stream_filters_hash_global(), 8, NULL, NULL, 1);

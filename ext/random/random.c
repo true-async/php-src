@@ -24,6 +24,7 @@
 #include <math.h>
 
 #include "php.h"
+#include "php_main.h"
 
 #include "Zend/zend_exceptions.h"
 
@@ -716,6 +717,59 @@ static PHP_GINIT_FUNCTION(random)
 }
 /* }}} */
 
+/* See php_request_state_reset(). Without this one request could seed, or learn, the
+ * numbers of the next one. */
+static void php_random_request_reset(php_request_reset_phase phase, bool others_running)
+{
+	if (phase == PHP_REQUEST_RESET_BASELINE) {
+		RANDOM_G(combined_lcg_seeded) = false;
+		RANDOM_G(mt19937_seeded) = false;
+	}
+}
+
+/* Requests that run side by side each have their own mt_rand() and lcg_value()
+ * state, seeded when they first use it: with one shared state a request could
+ * work out the numbers another one draws. */
+typedef struct {
+	bool combined_lcg_seeded;
+	bool mt19937_seeded;
+	int32_t combined_lcg[2];
+	php_random_status_state_mt19937 mt19937;
+} php_random_request_state;
+
+static void php_random_state_suspend(void *state)
+{
+	php_random_request_state *saved = state;
+
+	saved->combined_lcg_seeded = RANDOM_G(combined_lcg_seeded);
+	saved->mt19937_seeded = RANDOM_G(mt19937_seeded);
+	memcpy(saved->combined_lcg, RANDOM_G(combined_lcg), sizeof(saved->combined_lcg));
+	saved->mt19937 = RANDOM_G(mt19937);
+	RANDOM_G(combined_lcg_seeded) = false;
+	RANDOM_G(mt19937_seeded) = false;
+}
+
+static void php_random_state_resume(const void *state)
+{
+	const php_random_request_state *saved = state;
+
+	RANDOM_G(combined_lcg_seeded) = saved->combined_lcg_seeded;
+	RANDOM_G(mt19937_seeded) = saved->mt19937_seeded;
+	memcpy(RANDOM_G(combined_lcg), saved->combined_lcg, sizeof(saved->combined_lcg));
+	RANDOM_G(mt19937) = saved->mt19937;
+}
+
+static const php_request_state_ops php_random_state_ops = {
+	.name = "random",
+	/* scope: a flow that seeds mt_srand() expects its own sequence; the generator is its state */
+	.scope = PHP_REQUEST_STATE_SCOPE_CONTEXT,
+	.description = "the mt_rand()/rand() and lcg_value() sequences",
+	.size = sizeof(php_random_request_state),
+	.suspend = php_random_state_suspend,
+	.resume = php_random_state_resume,
+	.reset = php_random_request_reset,
+};
+
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(random)
 {
@@ -783,6 +837,8 @@ PHP_MINIT_FUNCTION(random)
 	random_ce_Random_IntervalBoundary = register_class_Random_IntervalBoundary();
 
 	register_random_symbols(module_number);
+
+	php_request_state_register(&php_random_state_ops);
 
 	return SUCCESS;
 }

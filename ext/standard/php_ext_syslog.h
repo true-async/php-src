@@ -18,9 +18,11 @@
 #ifdef HAVE_SYSLOG_H
 
 #include "php_syslog.h"
+#include "php_main.h"
 
 PHP_MINIT_FUNCTION(syslog);
 PHP_RSHUTDOWN_FUNCTION(syslog);
+void php_syslog_request_reset(php_request_reset_phase phase, bool others_running);
 
 #endif
 

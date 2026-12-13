@@ -469,6 +469,42 @@ function zend_test_override_libxml_global_state(): void {}
     /** @compile-time-eval */
     function zend_test_gh19792(): void {}
 
+    /**
+     * The registry of request state, in order: name, description, kind ("isolated" is switched
+     * between requests, "shared" is not and is documented as such, "reset" is only put back when a
+     * request ends) and whether it has a reset hook.
+     * @return list<array{name: string, description: string, kind: string, reset: bool}>
+     */
+    function zend_test_request_state_registry(): array {}
+
+    /**
+     * Plays a SAPI that serves two requests with one script: runs $first as a request, sets it
+     * aside, runs $second as another request, brings the first one back and runs $third in it.
+     * Returns what the three returned.
+     * @return array{0: mixed, 1: mixed, 2: mixed}
+     */
+    function zend_test_request_context_probe(callable $first, callable $second, callable $third): array {}
+
+    /**
+     * Runs the idle hooks of php_request_context_set_idle() by hand, with none set and with
+     * counting ones, and through suspend and resume. Returns [enter, leave] counts for each.
+     * @return array{unset: array{0: int, 1: int}, manual: array{0: int, 1: int}, suspend_resume: array{0: int, 1: int}}
+     */
+    function zend_test_request_idle_pair(): array {}
+
+    /**
+     * php_worker_release_superglobals(): empties $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST and
+     * $_SERVER, removes $_SESSION, repeats while destructors put data back (at most 8 passes).
+     * Returns whether anything was released.
+     */
+    function zend_test_release_superglobals(): bool {}
+
+    /**
+     * The loaded modules with an RSHUTDOWN and no entry in the registry.
+     * @return list<string>
+     */
+    function zend_test_request_state_audit(): array {}
+
     /* @param resource $stream */
     function zend_test_handle_post_data(mixed $stream, string $content_type, int $content_length): void {}
 

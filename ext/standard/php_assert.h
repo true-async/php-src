@@ -15,6 +15,8 @@
 #ifndef PHP_ASSERT_H
 #define PHP_ASSERT_H
 
+#include "php_main.h"
+
 PHP_MINIT_FUNCTION(assert);
 PHP_MSHUTDOWN_FUNCTION(assert);
 PHP_RINIT_FUNCTION(assert);
@@ -30,5 +32,7 @@ enum {
 };
 
 extern PHPAPI zend_class_entry *assertion_error_ce;
+
+void php_assert_request_reset(php_request_reset_phase phase, bool others_running);
 
 #endif /* PHP_ASSERT_H */

@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "php.h"
+#include "php_main.h"
 #include "ZendAccelerator.h"
 #include "zend_API.h"
 #include "zend_closures.h"
@@ -463,9 +464,23 @@ static ZEND_NAMED_FUNCTION(accel_is_readable)
 	}
 }
 
+void zend_accel_request_reset(php_request_reset_phase phase, bool others_running);
+
+/* The cache is shared by every request of the process; what is kept per
+ * request (its time, the lookup caches) is set again when a request starts. */
+static const php_request_state_ops zend_accel_state_ops = {
+	.name = "opcache",
+	/* scope: compiled scripts belong to the process, no flow owns them */
+	.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+	.description = "the compiled scripts, the file cache and its restarts; the per request lookup caches are set again when a request starts",
+	.flags = PHP_REQUEST_STATE_SHARED,
+	.reset = zend_accel_request_reset,
+};
+
 static ZEND_MINIT_FUNCTION(zend_accelerator)
 {
 	start_accel_extension();
+	php_request_state_register(&zend_accel_state_ops);
 
 	return SUCCESS;
 }
