@@ -469,14 +469,11 @@ static void fpm_worker_report_busy(void)
 	}
 }
 
-/* The child takes no request beyond pm.max_requests: a request is counted when
- * it ends, the ones in flight will be. */
+/* A request is counted towards pm.max_requests when it is taken (fpm_worker_start()),
+ * so that requests dropped by a dying script count too. */
 static bool fpm_worker_draining(void)
 {
-	const php_worker_counter *counter = &fpm_worker.counter;
-
-	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown()
-		|| (counter->max_requests && counter->requests + fpm_worker_async.in_flight >= counter->max_requests);
+	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown() || fpm_worker_requests_exhausted();
 }
 
 static bool fpm_worker_accept_side_by_side_idle(void)
@@ -571,7 +568,8 @@ static void fpm_worker_serve(void)
 	fpm_worker_leave_idle();
 	slot->bound = true;
 	fpm_worker.in_request = true;
-	php_worker_counter_begin(&fpm_worker.counter);
+	/* by fpm_worker_start() */
+	fpm_worker.counter.counted = true;
 
 	/* Recorded before the request can give way: a request that is set aside
 	 * leaves the engine in the recorded state for the next one. A request that
@@ -654,6 +652,7 @@ static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handl
 	slot->scope = scope;
 	zend_fcc_dup(&slot->handler, handler);
 	fpm_worker_async.in_flight++;
+	fpm_worker.counter.requests++;
 
 	return true;
 }
@@ -671,6 +670,9 @@ static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
 
 		if (slot == NULL) {
 			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0) {
+				if (fpm_worker_requests_exhausted()) {
+					fpm_worker_stop();
+				}
 				return false;
 			}
 			fpm_worker_wait_for_request_end();

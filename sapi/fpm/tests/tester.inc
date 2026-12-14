@@ -928,6 +928,9 @@ class Tester
         try {
             $connections = array_map(
                 function ($requestData) use ($address, $connKeepAlive, $socketKeepAlive, $writeDelay) {
+                    if (isset($requestData['connectDelay'])) {
+                        usleep($requestData['connectDelay']);
+                    }
                     $client = $this->getClient($requestData['address'] ?? $address, $connKeepAlive, $socketKeepAlive);
                     $params = $this->getRequestParams(
                         $requestData['query'] ?? '',

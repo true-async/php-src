@@ -143,10 +143,16 @@ static void sig_soft_quit(int signo) /* {{{ */
 {
 	int saved_errno = errno;
 
-	/* closing fastcgi listening socket will force fcgi_accept() exit immediately */
-	close(fpm_globals.listening_socket);
-	if (0 > socket(AF_UNIX, SOCK_STREAM, 0)) {
-		zlog(ZLOG_WARNING, "failed to create a new socket");
+	/* A worker script waits for connections on a non-blocking socket, polled in
+	 * the async reactor, and checks for the shutdown at least every 500 ms. The
+	 * socket stays open: closed under the reactor's poll, it would stay in its
+	 * epoll set, and a queued connection would wake the reactor over and over. */
+	if (!fpm_php_worker_script()) {
+		/* closing fastcgi listening socket will force fcgi_accept() exit immediately */
+		close(fpm_globals.listening_socket);
+		if (0 > socket(AF_UNIX, SOCK_STREAM, 0)) {
+			zlog(ZLOG_WARNING, "failed to create a new socket");
+		}
 	}
 	fpm_php_soft_quit();
 	errno = saved_errno;

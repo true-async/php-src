@@ -1568,6 +1568,10 @@ int fcgi_accept_request(fcgi_request *req)
 					socklen_t len = sizeof(sa);
 
 					while (1) {
+						/* a worker's listen socket stays open on SIGQUIT */
+						if (in_shutdown) {
+							return -1;
+						}
 						FCGI_LOCK(req->listen_socket);
 						req->fd = accept(listen_socket, (struct sockaddr *)&sa, &len);
 						FCGI_UNLOCK(req->listen_socket);
