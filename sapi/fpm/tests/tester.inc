@@ -1301,8 +1301,26 @@ class Tester
 
                 return call_user_func_array([$this, $functionName], $varValue);
             },
-            $template
+            $this->withWorkerConcurrency($template)
         );
+    }
+
+    /**
+     * Serve the requests of worker pools side by side when TEST_FPM_WORKER_CONCURRENCY
+     * is set, unless the pool sets worker.concurrency itself.
+     *
+     * @param string $template
+     *
+     * @return string
+     */
+    private function withWorkerConcurrency(string $template): string
+    {
+        $concurrency = (int) getenv('TEST_FPM_WORKER_CONCURRENCY');
+        if ($concurrency < 2 || preg_match('/^\s*worker\.concurrency\s*=/m', $template)) {
+            return $template;
+        }
+
+        return preg_replace('/^(\s*worker\.script\s*=.*)$/m', "$1\nworker.concurrency = $concurrency", $template);
     }
 
     /**
