@@ -171,6 +171,11 @@ PHPAPI void php_worker_request_run_shutdown_functions(void)
 	}
 }
 
+PHPAPI void php_worker_request_drop_shutdown_functions(void)
+{
+	php_request_shutdown_functions_drop();
+}
+
 PHPAPI void php_worker_request_complete(void)
 {
 	php_worker_request_run_shutdown_functions();

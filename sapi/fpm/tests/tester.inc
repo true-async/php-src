@@ -932,11 +932,17 @@ class Tester
                         usleep($requestData['connectDelay']);
                     }
                     $client = $this->getClient($requestData['address'] ?? $address, $connKeepAlive, $socketKeepAlive);
+                    $stdin = $requestData['stdin'] ?? false;
                     $params = $this->getRequestParams(
                         $requestData['query'] ?? '',
                         $requestData['headers'] ?? [],
-                        $requestData['uri'] ?? null
+                        $requestData['uri'] ?? null,
+                        stdin: $stdin === false ? null : $stdin,
+                        method: $requestData['method'] ?? null
                     );
+                    if (isset($requestData['contentLength'])) {
+                        $params['CONTENT_LENGTH'] = (string) $requestData['contentLength'];
+                    }
                     $this->trace('Request params', $params);
 
                     if (isset($requestData['delay'])) {
@@ -945,7 +951,8 @@ class Tester
 
                     return [
                         'client'    => $client,
-                        'requestId' => $client->async_request($params, false, $writeDelay),
+                        'requestId' => $client->async_request($params, $stdin, $writeDelay,
+                            ! ($requestData['stdinOpen'] ?? false)),
                     ];
                 },
                 $requests

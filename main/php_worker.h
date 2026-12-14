@@ -79,6 +79,10 @@ PHPAPI void php_worker_request_complete(void);
  * status can still change after them. Safe to call twice. */
 PHPAPI void php_worker_request_run_shutdown_functions(void);
 
+/* The request was stopped: the functions it registered with
+ * register_shutdown_function() are dropped without running. */
+PHPAPI void php_worker_request_drop_shutdown_functions(void);
+
 /* The request ends in the engine: php_worker_request_complete(), then the
  * modules put back what the request changed, and the request data ($_GET and
  * the like) is dropped so that the destructors of what it held run now.

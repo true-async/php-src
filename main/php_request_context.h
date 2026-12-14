@@ -189,6 +189,8 @@ void php_request_shutdown_functions_run(void);
 void php_request_shutdown_functions_merge(void);
 /* Forgets that the functions were set aside, without moving anything. */
 void php_request_shutdown_functions_forget(void);
+/* Drops the request's functions without running them and puts the boot ones back. */
+void php_request_shutdown_functions_drop(void);
 
 /* The audit ---------------------------------------------------------------- */
 

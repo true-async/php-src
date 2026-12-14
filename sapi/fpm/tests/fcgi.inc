@@ -777,7 +777,7 @@ class Client
      * @throws TimedOutException
      * @throws \Exception
      */
-    public function async_request(array $params, $stdin, int $writeDelayMs = 0)
+    public function async_request(array $params, $stdin, int $writeDelayMs = 0, bool $endStdin = true)
     {
         $this->connect();
 
@@ -806,7 +806,10 @@ class Client
         if ($stdin) {
             $request .= $this->buildPacket(self::STDIN, $stdin, $id);
         }
-        $request .= $this->buildPacket(self::STDIN, '', $id);
+        // left open, the body never ends: the server waits for the rest
+        if ($endStdin) {
+            $request .= $this->buildPacket(self::STDIN, '', $id);
+        }
 
         if ($writeDelayMs > 0) {
             usleep($writeDelayMs * 1000);

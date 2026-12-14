@@ -348,6 +348,17 @@ void php_request_shutdown_functions_forget(void)
 	php_request_boot.shutdown_functions_isolated = false;
 }
 
+void php_request_shutdown_functions_drop(void)
+{
+	if (!php_request_boot.shutdown_functions_isolated) {
+		return;
+	}
+
+	php_free_shutdown_functions();
+	BG(user_shutdown_function_names) = php_request_boot.boot_shutdown_functions;
+	php_request_boot.shutdown_functions_isolated = false;
+}
+
 void php_request_shutdown_functions_merge(void)
 {
 	HashTable *boot = php_request_boot.boot_shutdown_functions;

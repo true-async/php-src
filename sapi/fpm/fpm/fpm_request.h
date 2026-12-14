@@ -3,6 +3,11 @@
 #ifndef FPM_REQUEST_H
 #define FPM_REQUEST_H 1
 
+#include <time.h>
+#ifdef HAVE_TIMES
+# include <sys/times.h>
+#endif
+
 /* hanging in accept() */
 void fpm_request_accepting(void);
 /* start reading fastcgi request from very first byte */
@@ -23,6 +28,10 @@ struct timeval;
  * requests side by side shows another one. */
 struct fpm_request_shown {
 	struct timeval accepted;
+	time_t accepted_epoch;
+#ifdef HAVE_TIMES
+	struct tms cpu_accepted;
+#endif
 	char request_uri[512];
 	char query_string[2048];
 	char request_method[16];
@@ -31,8 +40,10 @@ struct fpm_request_shown {
 	char auth_user[32];
 };
 
-/* Keeps what fpm_request_info() wrote; accepted is the caller's. */
-void fpm_request_keep_shown(struct fpm_request_shown *shown);
+/* The request is taken now; nothing is known of it yet. */
+void fpm_request_shown_begin(struct fpm_request_shown *shown);
+/* What fpm_request_info() shows, from the request's own state. */
+void fpm_request_shown_fill(struct fpm_request_shown *shown);
 /* Shows a request kept aside as the one executing: request_terminate_timeout, the
  * slow log and the request's duration run from its accepted. */
 void fpm_request_show(const struct fpm_request_shown *shown);

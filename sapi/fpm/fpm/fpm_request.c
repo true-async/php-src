@@ -169,23 +169,30 @@ void fpm_request_executing(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
-void fpm_request_keep_shown(struct fpm_request_shown *shown)
+void fpm_request_shown_begin(struct fpm_request_shown *shown)
 {
-	struct fpm_scoreboard_proc_s *proc;
+	memset(shown, 0, sizeof(*shown));
+	fpm_clock_get(&shown->accepted);
+	shown->accepted_epoch = time(NULL);
+#ifdef HAVE_TIMES
+	times(&shown->cpu_accepted);
+#endif
+}
 
-	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
-	if (proc == NULL) {
-		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
-		return;
-	}
+void fpm_request_shown_fill(struct fpm_request_shown *shown)
+{
+	char *request_uri = fpm_php_request_uri();
+	char *request_method = fpm_php_request_method();
+	char *script_filename = fpm_php_script_filename();
+	char *query_string = fpm_php_query_string();
+	char *auth_user = fpm_php_auth_user();
 
-	strlcpy(shown->request_uri, proc->request_uri, sizeof(shown->request_uri));
-	strlcpy(shown->query_string, proc->query_string, sizeof(shown->query_string));
-	strlcpy(shown->request_method, proc->request_method, sizeof(shown->request_method));
-	shown->content_length = proc->content_length;
-	strlcpy(shown->script_filename, proc->script_filename, sizeof(shown->script_filename));
-	strlcpy(shown->auth_user, proc->auth_user, sizeof(shown->auth_user));
-	fpm_scoreboard_proc_release(proc);
+	strlcpy(shown->request_uri, request_uri ? request_uri : "", sizeof(shown->request_uri));
+	strlcpy(shown->request_method, request_method ? request_method : "", sizeof(shown->request_method));
+	strlcpy(shown->script_filename, script_filename ? script_filename : "", sizeof(shown->script_filename));
+	strlcpy(shown->query_string, query_string ? query_string : "", sizeof(shown->query_string));
+	strlcpy(shown->auth_user, auth_user ? auth_user : "", sizeof(shown->auth_user));
+	shown->content_length = fpm_php_content_length();
 }
 
 void fpm_request_show(const struct fpm_request_shown *shown)
@@ -204,6 +211,10 @@ void fpm_request_show(const struct fpm_request_shown *shown)
 	proc->request_stage = FPM_REQUEST_EXECUTING;
 	proc->tv = now;
 	proc->accepted = shown->accepted;
+	proc->accepted_epoch = shown->accepted_epoch;
+#ifdef HAVE_TIMES
+	proc->cpu_accepted = shown->cpu_accepted;
+#endif
 	strlcpy(proc->request_uri, shown->request_uri, sizeof(proc->request_uri));
 	strlcpy(proc->query_string, shown->query_string, sizeof(proc->query_string));
 	strlcpy(proc->request_method, shown->request_method, sizeof(proc->request_method));
