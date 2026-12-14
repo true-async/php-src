@@ -169,6 +169,25 @@ void fpm_request_executing(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
+void fpm_request_accepted_beside(void)
+{
+	struct fpm_scoreboard_proc_s *proc;
+
+	fpm_scoreboard_update_begin(NULL);
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	proc->requests++;
+	fpm_scoreboard_proc_release(proc);
+
+	/* request++ */
+	fpm_scoreboard_update_commit(0, 0, 0, 0, 1, 0, 0, 0, FPM_SCOREBOARD_ACTION_INC, NULL);
+}
+
 void fpm_request_shown_begin(struct fpm_request_shown *shown)
 {
 	memset(shown, 0, sizeof(*shown));

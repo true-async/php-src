@@ -506,6 +506,8 @@ static void fpm_worker_report_busy(void)
 	if (fpm_worker_async.idle_reported) {
 		fpm_request_reading_headers();
 		fpm_worker_async.idle_reported = false;
+	} else {
+		fpm_request_accepted_beside();
 	}
 }
 

@@ -24,6 +24,10 @@ void fpm_request_finished(void);
 struct fpm_child_s;
 struct timeval;
 
+/* A child serving requests side by side took one more while busy: it is counted
+ * as fpm_request_reading_headers() counts the first. */
+void fpm_request_accepted_beside(void);
+
 /* What the scoreboard shows of a request, kept aside while a child serving
  * requests side by side shows another one. */
 struct fpm_request_shown {
