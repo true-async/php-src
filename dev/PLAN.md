@@ -27,7 +27,7 @@ Done when: `worker-reload-keepalive.phpt` passes with `TEST_FPM_WORKER_CONCURREN
 and the steps' tests pass; the FPM suite has no new failures.
 Tests: interleaved
 
-- [ ] S5.1 A connection reads its own requests, not the dispatcher
+- [x] S5.1 A connection reads its own requests, not the dispatcher (9c04027e266, 4a2b332f9bb)
       each accepted connection has a coroutine outside every request Scope that waits
       for its next request and reads the FastCGI parameters with a deadline (5 s, as
       today), then queues the connection as ready; the dispatcher waits for a ready
@@ -36,6 +36,8 @@ Tests: interleaved
       done: a client silent for 2 s before its parameters does not delay another
       client's request (new test); the FPM suite has no new failures
       tier: T2 · role: Critic
+      known: near `pm.max_requests` a connection that sends nothing holds the last
+      free place for up to 5 s; in a pool of one child the next client waits for it
 - [ ] S5.2 Kept connections are reused
       after the response a kept connection goes back to its coroutine for the next
       request; a connection without a request is closed with `force`; once the child

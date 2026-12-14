@@ -23,8 +23,9 @@ function worker_async_raw_params(array $params): string
     return $out;
 }
 
-/* BEGIN_REQUEST, PARAMS and an empty STDIN for a GET of script with query */
-function worker_async_raw_request(string $script, string $query): string
+/* BEGIN_REQUEST, PARAMS and an empty STDIN for a GET of script with query;
+ * keep asks the server to keep the connection open (FCGI_KEEP_CONN) */
+function worker_async_raw_request(string $script, string $query, bool $keep = false): string
 {
     $params = worker_async_raw_params([
         'GATEWAY_INTERFACE' => 'FastCGI/1.0',
@@ -35,7 +36,7 @@ function worker_async_raw_request(string $script, string $query): string
         'REQUEST_URI' => '/' . basename($script) . '?' . $query,
         'SERVER_PROTOCOL' => 'HTTP/1.1',
     ]);
-    return worker_async_raw_record(1, "\0\1\0\0\0\0\0\0")
+    return worker_async_raw_record(1, "\0\1" . ($keep ? "\1" : "\0") . "\0\0\0\0\0")
         . worker_async_raw_record(4, $params) . worker_async_raw_record(4, '')
         . worker_async_raw_record(5, '');
 }
@@ -93,4 +94,20 @@ function worker_async_raw_closed_after($socket, float $seconds): float
         }
     }
     return microtime(true) - $start;
+}
+
+/* The body of a response worker_async_raw_response() returned, or what went wrong */
+function worker_async_raw_body(?string $response): string
+{
+    if ($response === null) {
+        return 'no response';
+    }
+    $end = strpos($response, "\r\n\r\n");
+    return $end === false ? "no headers: $response" : substr($response, $end + 4);
+}
+
+/* The server closed the connection: it is readable and reads nothing */
+function worker_async_raw_is_closed($socket, float $seconds = 0.3): bool
+{
+    return worker_async_raw_closed_after($socket, $seconds) < $seconds;
 }

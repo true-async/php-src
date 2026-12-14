@@ -114,11 +114,12 @@ void fcgi_request_set_async(fcgi_request *req, bool async);
  * -1 as fcgi_accept_request() does. */
 int fcgi_accept_connection(fcgi_request *req);
 /* Waits for the first record of the next request on the connection the request
- * holds, as long as for a new connection. False with the connection closed when
+ * holds: as long as for a new connection, or, for a connection kept open after a
+ * request, until the idle hook gives up. False with the connection closed when
  * the client sent nothing in time or went away, or when the idle hook gives up
  * and nothing has arrived; false with the exception set and the connection open
  * when the wait is cancelled. */
-bool fcgi_wait_next_request(fcgi_request *req);
+bool fcgi_wait_next_request(fcgi_request *req, bool kept);
 /* Reads the request whose first record has arrived, giving the client as long
  * again as for its first record. Returns the connection, or
  * -1 with the connection closed (the client went away or sent garbage), or with

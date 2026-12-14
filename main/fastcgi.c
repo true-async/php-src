@@ -1539,25 +1539,54 @@ int fcgi_accept_connection(fcgi_request *req)
 	return fd;
 }
 
-bool fcgi_wait_next_request(fcgi_request *req)
+/* What is left of the last request on a kept connection: the empty FCGI_STDIN
+ * record that ends a body nobody read. It is no sign of a next request.
+ * Consumes it and returns true if that is all that arrived. */
+static bool fcgi_skip_stdin_end(fcgi_request *req)
 {
-	zend_hrtime_t deadline = zend_hrtime() + (zend_hrtime_t) FCGI_FIRST_RECORD_TIMEOUT * 1000000;
+	fcgi_header hdr;
+
+	if (recv(req->fd, (void *) &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT) != sizeof(hdr)
+			|| hdr.type != FCGI_STDIN || hdr.contentLengthB1 != 0 || hdr.contentLengthB0 != 0) {
+		return false;
+	}
+
+	size_t length = sizeof(hdr) + hdr.paddingLength;
+	unsigned char buf[sizeof(hdr) + 255];
+
+	return recv(req->fd, buf, length, MSG_DONTWAIT) == (ssize_t) length;
+}
+
+bool fcgi_wait_next_request(fcgi_request *req, bool kept)
+{
+	zend_hrtime_t deadline = kept ? 0 : zend_hrtime() + (zend_hrtime_t) FCGI_FIRST_RECORD_TIMEOUT * 1000000;
 
 	while (1) {
-		zend_hrtime_t now = zend_hrtime();
+		int timeout = FCGI_IDLE_INTERVAL;
 
-		if (now >= deadline) {
-			break;
+		if (deadline) {
+			zend_hrtime_t now = zend_hrtime();
+
+			if (now >= deadline) {
+				break;
+			}
+
+			int left = (int) ((deadline - now) / 1000000) + 1;
+			if (left < timeout) {
+				timeout = left;
+			}
 		}
 
-		int left = (int) ((deadline - now) / 1000000) + 1;
-		int ret = php_pollfd_for_ms(req->fd, POLLIN, left < FCGI_IDLE_INTERVAL ? left : FCGI_IDLE_INTERVAL);
+		int ret = php_pollfd_for_ms(req->fd, POLLIN, timeout);
 
 		if (ret > 0) {
-			if (ret & POLLIN) {
-				return true;
+			if (!(ret & POLLIN)) {
+				break;
 			}
-			break;
+			if (fcgi_skip_stdin_end(req)) {
+				continue;
+			}
+			return true;
 		}
 		if (ret < 0 && (errno != EINTR || EG(exception))) {
 			/* a cancelled wait leaves the connection to whoever cancelled it */

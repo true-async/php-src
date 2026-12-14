@@ -430,6 +430,12 @@ typedef struct {
 	bool reader_running;
 	/* the script ended while the request was half read: closed once the reactor is gone */
 	bool close_after_script;
+	/* the connection was kept open after a request: it may stay silent for long */
+	bool kept;
+	/* the order connections were kept in: the one idle longest goes first */
+	uint64_t kept_order;
+	/* a new connection needs the slot: the coroutine closes it unless a request arrived */
+	bool evict;
 	/* the order requests became ready in, which is the order they start in */
 	uint64_t ready_order;
 	/* the request's Scope; NULL unless the request runs */
@@ -462,6 +468,7 @@ ZEND_TLS struct {
 	/* slots whose request is being read, waits or runs */
 	int taken;
 	uint64_t ready_order;
+	uint64_t kept_order;
 	/* the worker script waits for a request that is ready or for the last one to end */
 	zend_coroutine_t *waiter;
 	/* the coroutine that takes connections from the listen socket while a slot is free */
@@ -651,7 +658,24 @@ static void fpm_worker_release_slot(fpm_worker_slot *slot)
 		fpm_worker_async.taken--;
 	}
 	slot->connection = FPM_WORKER_CONNECTION_NONE;
+	slot->kept = false;
+	slot->evict = false;
 	fpm_worker_wake(&fpm_worker_async.acceptor_waiter);
+}
+
+/* The request ended and its client keeps the connection: it waits for the next
+ * one, without counting as busy. The worker script starts its coroutine. */
+static void fpm_worker_keep_connection(fpm_worker_slot *slot)
+{
+	if (slot->taken) {
+		slot->taken = false;
+		fpm_worker_async.taken--;
+	}
+	slot->connection = FPM_WORKER_CONNECTION_READING;
+	slot->reader_running = false;
+	slot->kept = true;
+	slot->evict = false;
+	slot->kept_order = ++fpm_worker_async.kept_order;
 }
 
 static void fpm_worker_stop_terminate_timer(fpm_worker_slot *slot)
@@ -901,6 +925,10 @@ static void fpm_worker_serve(void)
 	php_worker_request_complete();
 	/* a cancellation from here on stops no code of the application */
 	slot->application_ran = false;
+	/* a child that drains takes no further request on the connection */
+	if (fpm_worker_draining()) {
+		fcgi_request_set_keep(slot->request, 0);
+	}
 	fpm_worker_end_request(fpm_worker_async.in_flight > 1);
 	fpm_worker_stop_terminate_timer(slot);
 	/* cancelled while the response was sent */
@@ -914,7 +942,11 @@ static void fpm_worker_serve(void)
 	zend_fcc_dtor(&slot->handler);
 
 	fpm_worker_async.in_flight--;
-	fpm_worker_release_slot(slot);
+	if (fcgi_is_closed(slot->request)) {
+		fpm_worker_release_slot(slot);
+	} else {
+		fpm_worker_keep_connection(slot);
+	}
 	fpm_worker_report_idle();
 	fpm_worker_wake_waiter();
 }
@@ -982,9 +1014,13 @@ static bool fpm_worker_accept_connection_idle(void)
 	return fpm_worker_may_accept() && fpm_worker_accept_idle();
 }
 
+/* The idle hook of a connection's coroutine, the only one that may close the
+ * connection while it waits in the reactor. */
 static bool fpm_worker_reading_idle(void)
 {
-	return !fpm_worker_leaving();
+	const fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
+
+	return !fpm_worker_leaving() && !slot->evict;
 }
 
 /* The coroutine of a connection: waits for its request and reads the FastCGI
@@ -994,14 +1030,15 @@ static void fpm_worker_read_connection(void)
 	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
 
 	fcgi_request_set_idle_hook(slot->request, fpm_worker_reading_idle);
-	bool arrived = fcgi_wait_next_request(slot->request);
+	bool arrived = fcgi_wait_next_request(slot->request, slot->kept);
 	fcgi_request_set_idle_hook(slot->request, NULL);
 
 	if (arrived) {
 		slot->taken = true;
 		fpm_worker_async.taken++;
+		slot->kept = false;
+		slot->evict = false;
 		if (fcgi_read_next_request(slot->request) >= 0) {
-			fcgi_request_set_keep(slot->request, 0);
 			slot->connection = FPM_WORKER_CONNECTION_READY;
 			slot->ready_order = ++fpm_worker_async.ready_order;
 			slot->reader_running = false;
@@ -1040,6 +1077,31 @@ static bool fpm_worker_spawn_reader(fpm_worker_slot *slot)
 	return true;
 }
 
+/* Every slot holds a connection and a new one waits on the listen socket, still
+ * there after the last wait, so no other child took it: the connection kept
+ * idle longest makes room. Its coroutine closes it, unless a request arrived. */
+static void fpm_worker_evict_for_new_connection(void)
+{
+	fpm_worker_slot *oldest = NULL;
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot->evict) {
+			return;
+		}
+		if (slot->connection == FPM_WORKER_CONNECTION_READING && slot->kept && slot->reader_running
+				&& (oldest == NULL || slot->kept_order < oldest->kept_order)) {
+			oldest = slot;
+		}
+	}
+
+	if (oldest != NULL
+			&& php_pollfd_for_ms(fcgi_request_get_listen_socket(oldest->request), POLLIN, 0) > 0) {
+		oldest->evict = true;
+	}
+}
+
 /* The coroutine that takes connections from the listen socket while a slot is
  * free and a request may still start. It runs in the worker script's Scope:
  * the end of the script cancels it. */
@@ -1049,6 +1111,7 @@ static void fpm_worker_accept_connections(void)
 		fpm_worker_slot *slot = fpm_worker_slot_in(FPM_WORKER_CONNECTION_NONE);
 
 		if (slot == NULL) {
+			fpm_worker_evict_for_new_connection();
 			fpm_worker_wait_in(&fpm_worker_async.acceptor_waiter);
 			if (EG(exception)) {
 				break;
