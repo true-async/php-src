@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: S3
+Updated: 2026-12-14 · Active: S4
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -67,7 +67,7 @@ Tests: interleaved
       are not reused; `max_execution_time` is not enforced; a client slow to send
       its FastCGI parameters holds up accepting for up to 5 s (S2.2 critic)
 
-## S3 — Process management
+## S3 — Process management  [done]
 
 Goal: an async child behaves under the process manager like a classic one.
 Done when: a reload with 10 requests in flight drops none of them.
@@ -92,10 +92,12 @@ Tests: interleaved
       sent may leave it at 200; while a request reads its body the scoreboard may
       show its URI with the oldest request's start; `max_execution_time` is still
       not enforced (S3.2 critic, two rounds)
-- [ ] S3.3 Opcache restart, idle accounting in the scoreboard, status page
+- [x] S3.3 (6c4459da940) Opcache restart, idle accounting in the scoreboard, status page
       done: with `pm = ondemand` and `worker.concurrency > 1` an idle child exits after
-      `pm.process_idle_timeout`; `opcache_reset()` restarts the worker script
+      `pm.process_idle_timeout`; `opcache_reset()` restarts the worker script once
+      the requests in flight are done; the status page counts every request
       tier: T2 · role: —
+      known: the status page shows one request per child, the oldest in flight
 
 ## S4 — The author's worker tests as acceptance
 
