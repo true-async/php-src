@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: S4
+Updated: 2026-12-14 · Active: none, all stages done
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -58,7 +58,7 @@ Tests: interleaved
       known: the `streams` entry wipes `FG(stream_error_state)` at END and does not
       move it on suspend (S1.1 critic, finding 5); a fatal error or the memory limit
       in any request ends every request of the child (the engine's fatal path is the
-      process's); `session.auto_start` starts no session with concurrency; with
+      process's; since S4.1 each gets a 500 and the script boots again); with
       concurrency `php_worker_handle_request()` returns once a request has started,
       not once it is done; coroutines of a request run with no request state when
       spawned in a root `Async\Scope` or `Async\Pool`, and garbage collected
@@ -99,12 +99,20 @@ Tests: interleaved
       tier: T2 · role: —
       known: the status page shows one request per child, the oldest in flight
 
-## S4 — The author's worker tests as acceptance
+## S4 — The author's worker tests as acceptance  [done]
 
 Goal: the behaviour the author's `worker-*.phpt` describe holds on the ABI.
 Done when: the ported `worker-*.phpt` run; each failure is fixed or reported with its cause.
 Tests: interleaved
 
-- [ ] S4.1 Port `sapi/fpm/tests/worker-*.phpt` to the ABI mode
+- [x] S4.1 Port `sapi/fpm/tests/worker-*.phpt` to the ABI mode (58086749060, ab62d971b23)
       done: `make test TESTS=sapi/fpm/tests/` runs them; the report lists each failure and its cause
-      tier: T1 · role: —
+      tier: T2 (grew: a registry hook and a fastcgi call) · role: Critic
+      run: `TEST_FPM_WORKER_CONCURRENCY=4 make test TESTS=sapi/fpm/tests/` gives every
+      worker pool `worker.concurrency = 4`
+      known: with concurrency 4 (2026-12-14) 33 of 36 pass; `worker-reload-keepalive`
+      fails because kept connections are not reused; `worker-fatal-error` fails
+      because the failed request is answered before the script ends, so the boot
+      shutdown functions' output goes to no request; `worker-outside-worker-mode`
+      fails in this environment in both modes; a warning logged while a request is
+      current reaches that client's FastCGI stderr
