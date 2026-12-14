@@ -898,6 +898,9 @@ class Tester
      * @param bool        $connKeepAlive
      * @param int         $readTimeout
      * @param int         $writeDelay
+     * @param callable|null $afterSend called once every request is sent, before any response is read
+     * @param bool        $closeAfterRead close each connection once its response is read, as a web server
+     *                                    does: FPM holds a connection until the client closes it
      *
      * @return Response[]
      * @throws \Exception
@@ -911,6 +914,8 @@ class Tester
         bool $socketKeepAlive = false,
         int $readTimeout = 0,
         int $writeDelay = 0,
+        ?callable $afterSend = null,
+        bool $closeAfterRead = false,
     ) {
         if (is_numeric($requests)) {
             $requests = array_fill(0, $requests, []);
@@ -943,10 +948,17 @@ class Tester
                 $requests
             );
 
-            $responses = array_map(function ($conn) use ($readTimeout) {
+            if ($afterSend !== null) {
+                $afterSend();
+            }
+
+            $responses = array_map(function ($conn) use ($readTimeout, $closeAfterRead) {
                 $response = $this->createResponse(
                     $conn['client']->wait_for_response_data($conn['requestId'], $readTimeout)
                 );
+                if ($closeAfterRead) {
+                    $conn['client']->closeConnection();
+                }
                 if ($this->debug) {
                     $response->debugOutput();
                 }

@@ -469,9 +469,14 @@ static void fpm_worker_report_busy(void)
 	}
 }
 
+/* The child takes no request beyond pm.max_requests: a request is counted when
+ * it ends, the ones in flight will be. */
 static bool fpm_worker_draining(void)
 {
-	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown();
+	const php_worker_counter *counter = &fpm_worker.counter;
+
+	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown()
+		|| (counter->max_requests && counter->requests + fpm_worker_async.in_flight >= counter->max_requests);
 }
 
 static bool fpm_worker_accept_side_by_side_idle(void)

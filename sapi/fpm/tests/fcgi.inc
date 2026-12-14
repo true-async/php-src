@@ -489,6 +489,14 @@ class Client
     }
 
     /**
+     * Close the connection, as a web server does once it has the response.
+     */
+    public function closeConnection(): void
+    {
+        $this->transport->close();
+    }
+
+    /**
      * Get the keep alive status
      *
      * @return bool true if the connection should stay alive, false otherwise
