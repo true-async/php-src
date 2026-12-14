@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-13 · Active: S3
+Updated: 2026-12-14 · Active: S3
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -80,9 +80,18 @@ Tests: interleaved
       known: a request's slot is held until its client closes the connection, as a
       classic child is held; a script busy outside php_worker_handle_request()
       notices SIGQUIT only when it calls it again (S3.1 critic)
-- [ ] S3.2 `request_terminate_timeout` cancels the request's Scope
-      done: a request past the limit gets 500, the others in flight finish with 200
+- [x] S3.2 (539e21178d7, 0197631276e, 7e1c579a3e4, a1741fddb44) `request_terminate_timeout` cancels the request's Scope
+      done: a request past the limit gets 500, the others in flight finish with 200;
+      short requests that overlap for longer than the limit do not get the child
+      stopped; a request that never gives way gets it stopped by the master
+      FPM_WORKER_TERMINATE_GRACE seconds after the limit
       tier: T2 · role: Critic
+      known: a handler that catches the cancellation and keeps running past the
+      grace gets the child stopped, the other requests with it; the slow log traces
+      whatever runs, not the oldest request; a cancellation while the response is
+      sent may leave it at 200; while a request reads its body the scoreboard may
+      show its URI with the oldest request's start; `max_execution_time` is still
+      not enforced (S3.2 critic, two rounds)
 - [ ] S3.3 Opcache restart, idle accounting in the scoreboard, status page
       done: with `pm = ondemand` and `worker.concurrency > 1` an idle child exits after
       `pm.process_idle_timeout`; `opcache_reset()` restarts the worker script
