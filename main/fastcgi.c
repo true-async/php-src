@@ -234,6 +234,8 @@ struct _fcgi_request {
 	uint32_t       io_depth;
 	/* the idle hook gave up while waiting for a connection */
 	bool           idle_accepting;
+	/* fcgi_accept_connection(): the request is read later, by fcgi_read_next_request() */
+	bool           accept_only;
 
 	int            has_env;
 	fcgi_hash      env;
@@ -245,6 +247,8 @@ static fcgi_logger fcgi_log;
 #endif
 
 #define FCGI_IDLE_INTERVAL 500
+/* ms a new connection may stay silent before its first record */
+#define FCGI_FIRST_RECORD_TIMEOUT 5000
 
 #if EAGAIN == EWOULDBLOCK
 # define FCGI_WOULD_BLOCK(error) ((error) == EAGAIN)
@@ -1506,6 +1510,54 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
 #endif
 }
 
+#ifndef _WIN32
+int fcgi_accept_connection(fcgi_request *req)
+{
+	ZEND_ASSERT(req->fd < 0);
+
+	req->accept_only = true;
+	int fd = fcgi_accept_request(req);
+	req->accept_only = false;
+
+	return fd;
+}
+
+bool fcgi_wait_next_request(fcgi_request *req)
+{
+	int ret;
+
+	do {
+		errno = 0;
+		ret = php_pollfd_for_ms(req->fd, POLLIN, FCGI_FIRST_RECORD_TIMEOUT);
+	} while (ret < 0 && errno == EINTR && !EG(exception));
+
+	if (ret > 0 && (ret & POLLIN)) {
+		return true;
+	}
+
+	/* a cancelled wait leaves the connection to whoever cancelled it */
+	if (!EG(exception)) {
+		fcgi_close(req, 1, 0);
+	}
+
+	return false;
+}
+
+int fcgi_read_next_request(fcgi_request *req)
+{
+	req->hook.on_read();
+	if (fcgi_read_request(req) == 1) {
+		return req->fd;
+	}
+
+	if (!EG(exception)) {
+		fcgi_close(req, 1, 1);
+	}
+
+	return -1;
+}
+#endif
+
 bool fcgi_request_wrote(const fcgi_request *req)
 {
 	return req->wrote;
@@ -1639,12 +1691,15 @@ int fcgi_accept_request(fcgi_request *req)
 #ifdef _WIN32
 				break;
 #else
+				if (req->fd >= 0 && req->accept_only) {
+					return req->fd;
+				}
 				if (req->fd >= 0) {
 					int ret;
 
 					do {
 						errno = 0;
-						ret = php_pollfd_for_ms(req->fd, POLLIN, 5000);
+						ret = php_pollfd_for_ms(req->fd, POLLIN, FCGI_FIRST_RECORD_TIMEOUT);
 					} while (ret < 0 && errno == EINTR);
 					if (ret > 0 && (ret & POLLIN)) {
 						break;

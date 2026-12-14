@@ -402,9 +402,27 @@ typedef enum {
 	FPM_WORKER_TERMINATE_REPORTED,
 } fpm_worker_terminate_state;
 
+/* Where the connection of a slot is. A slot is a connection: it is read by a
+ * coroutine of its own, outside every request, and served in the request's Scope. */
+typedef enum {
+	/* no connection: the acceptor may take one into the slot */
+	FPM_WORKER_CONNECTION_NONE,
+	/* accepted, its coroutine waits for the request or reads it */
+	FPM_WORKER_CONNECTION_READING,
+	/* the request is read and waits for php_worker_handle_request() */
+	FPM_WORKER_CONNECTION_READY,
+	/* the request runs in its Scope */
+	FPM_WORKER_CONNECTION_SERVING,
+} fpm_worker_connection;
+
 typedef struct {
 	fcgi_request *request;
-	/* the request's Scope; NULL while the slot is free */
+	fpm_worker_connection connection;
+	/* the request is being read or waits: the child is busy with it */
+	bool taken;
+	/* the order requests became ready in, which is the order they start in */
+	uint64_t ready_order;
+	/* the request's Scope; NULL unless the request runs */
 	zend_async_scope_t *scope;
 	/* the handler the worker script passed */
 	zend_fcall_info_cache handler;
@@ -431,8 +449,15 @@ ZEND_TLS struct {
 	int in_flight;
 	/* the scoreboard counts the child as idle */
 	bool idle_reported;
-	/* the worker script waits for a free slot or for the last request */
+	/* slots whose request is being read, waits or runs */
+	int taken;
+	uint64_t ready_order;
+	/* the worker script waits for a request that is ready or for the last one to end */
 	zend_coroutine_t *waiter;
+	/* the coroutine that takes connections from the listen socket while a slot is free */
+	bool acceptor_running;
+	/* it waits for a slot */
+	zend_coroutine_t *acceptor_waiter;
 } fpm_worker_async;
 
 static bool fpm_worker_side_by_side(void)
@@ -497,7 +522,7 @@ static void fpm_worker_request_switch(zend_async_scope_t *from, zend_async_scope
  * only when none is: the process manager stops idle children. */
 static void fpm_worker_report_idle(void)
 {
-	if (fpm_worker_async.in_flight == 0 && !fpm_worker_async.idle_reported) {
+	if (fpm_worker_async.taken == 0 && !fpm_worker_async.idle_reported) {
 		fpm_request_accepting();
 		fpm_worker_async.idle_reported = true;
 	}
@@ -570,13 +595,9 @@ static bool fpm_worker_draining(void)
 	return fpm_worker.stop || fpm_worker.restart || fcgi_in_shutdown() || fpm_worker_requests_exhausted();
 }
 
-static bool fpm_worker_accept_side_by_side_idle(void)
-{
-	return !fpm_worker_draining() && fpm_worker_accept_idle();
-}
-
-/* The worker script waits until a request ends, at most the idle interval. */
-static void fpm_worker_wait_for_request_end(void)
+/* The current coroutine waits until woken through *waiter, at most the idle
+ * interval, after which the caller looks at the state again. */
+static void fpm_worker_wait_in(zend_coroutine_t **waiter)
 {
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
@@ -585,20 +606,42 @@ static void fpm_worker_wait_for_request_end(void)
 		return;
 	}
 
-	fpm_worker_async.waiter = coroutine;
+	*waiter = coroutine;
 	ZEND_ASYNC_SUSPEND();
-	fpm_worker_async.waiter = NULL;
+	*waiter = NULL;
 	zend_async_waker_clean(coroutine);
+}
+
+static void fpm_worker_wake(zend_coroutine_t **waiter)
+{
+	zend_coroutine_t *coroutine = *waiter;
+
+	if (coroutine != NULL) {
+		*waiter = NULL;
+		ZEND_ASYNC_RESUME(coroutine);
+	}
+}
+
+/* The worker script waits until a request is ready or ends. */
+static void fpm_worker_wait_for_request_end(void)
+{
+	fpm_worker_wait_in(&fpm_worker_async.waiter);
 }
 
 static void fpm_worker_wake_waiter(void)
 {
-	zend_coroutine_t *waiter = fpm_worker_async.waiter;
+	fpm_worker_wake(&fpm_worker_async.waiter);
+}
 
-	if (waiter != NULL) {
-		fpm_worker_async.waiter = NULL;
-		ZEND_ASYNC_RESUME(waiter);
+/* The slot has no connection any more: the acceptor may fill it. */
+static void fpm_worker_release_slot(fpm_worker_slot *slot)
+{
+	if (slot->taken) {
+		slot->taken = false;
+		fpm_worker_async.taken--;
 	}
+	slot->connection = FPM_WORKER_CONNECTION_NONE;
+	fpm_worker_wake(&fpm_worker_async.acceptor_waiter);
 }
 
 static void fpm_worker_stop_terminate_timer(fpm_worker_slot *slot)
@@ -861,38 +904,148 @@ static void fpm_worker_serve(void)
 	zend_fcc_dtor(&slot->handler);
 
 	fpm_worker_async.in_flight--;
+	fpm_worker_release_slot(slot);
 	fpm_worker_report_idle();
 	fpm_worker_wake_waiter();
 }
 
-static fpm_worker_slot *fpm_worker_free_slot(void)
+static fpm_worker_slot *fpm_worker_slot_in(fpm_worker_connection connection)
 {
+	fpm_worker_slot *found = NULL;
+
 	for (int i = 0; i < fpm_worker_async.size; i++) {
-		if (fpm_worker_async.slots[i].scope == NULL) {
-			return &fpm_worker_async.slots[i];
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot->connection == connection && (found == NULL || slot->ready_order < found->ready_order)) {
+			found = slot;
 		}
 	}
 
-	return NULL;
+	return found;
 }
 
-/* Accepts a connection into slot and reads its FastCGI parameters. */
-static bool fpm_worker_accept_into(fpm_worker_slot *slot)
+/* Connections taken that have not started a request yet */
+static int fpm_worker_connections_pending(void)
 {
-	fcgi_request_set_idle_hook(slot->request, fpm_worker_accept_side_by_side_idle);
-	int accepted = fcgi_accept_request(slot->request);
-	fcgi_request_set_idle_hook(slot->request, NULL);
+	int pending = 0;
 
-	if (accepted < 0) {
-		/* a cancelled wait is the script's business, not a reason to stop */
-		if (!fpm_worker_draining() && !fpm_worker_opcache_wants_restart() && !EG(exception)) {
-			fpm_worker_stop();
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		fpm_worker_connection connection = fpm_worker_async.slots[i].connection;
+
+		if (connection == FPM_WORKER_CONNECTION_READING || connection == FPM_WORKER_CONNECTION_READY) {
+			pending++;
 		}
+	}
+
+	return pending;
+}
+
+/* A connection taken now could start a request: the child is not draining and
+ * the connections already taken do not use up pm.max_requests. */
+static bool fpm_worker_may_accept(void)
+{
+	if (fpm_worker_draining()) {
 		return false;
 	}
 
-	fcgi_request_set_keep(slot->request, 0);
-	return true;
+	return fpm_worker.counter.max_requests <= 0
+		|| fpm_worker.counter.requests + fpm_worker_connections_pending() < fpm_worker.counter.max_requests;
+}
+
+static bool fpm_worker_accept_connection_idle(void)
+{
+	return fpm_worker_may_accept() && fpm_worker_accept_idle();
+}
+
+/* The coroutine of a connection: waits for its request and reads the FastCGI
+ * parameters, so that a slow client holds up no one else. */
+static void fpm_worker_read_connection(void)
+{
+	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
+
+	if (fcgi_wait_next_request(slot->request)) {
+		slot->taken = true;
+		fpm_worker_async.taken++;
+		if (fcgi_read_next_request(slot->request) >= 0) {
+			fcgi_request_set_keep(slot->request, 0);
+			slot->connection = FPM_WORKER_CONNECTION_READY;
+			slot->ready_order = ++fpm_worker_async.ready_order;
+			fpm_worker_wake_waiter();
+			return;
+		}
+	}
+
+	/* the script ends: fpm_worker_side_by_side_abandon() closes the connection */
+	if (EG(exception)) {
+		return;
+	}
+
+	fpm_worker_release_slot(slot);
+	fpm_worker_report_idle();
+	fpm_worker_wake_waiter();
+}
+
+/* The coroutine that takes connections from the listen socket while a slot is
+ * free and a request may still start. It runs in the worker script's Scope:
+ * the end of the script cancels it. */
+static void fpm_worker_accept_connections(void)
+{
+	while (fpm_worker_may_accept()) {
+		fpm_worker_slot *slot = fpm_worker_slot_in(FPM_WORKER_CONNECTION_NONE);
+
+		if (slot == NULL) {
+			fpm_worker_wait_in(&fpm_worker_async.acceptor_waiter);
+			if (EG(exception)) {
+				break;
+			}
+			continue;
+		}
+
+		fcgi_request_set_idle_hook(slot->request, fpm_worker_accept_connection_idle);
+		int accepted = fcgi_accept_connection(slot->request);
+		fcgi_request_set_idle_hook(slot->request, NULL);
+
+		if (accepted < 0) {
+			if (EG(exception)) {
+				break;
+			}
+			/* the idle hook gave up: the loop sees why */
+			if (fpm_worker_draining() || fpm_worker_opcache_wants_restart() || !fpm_worker_may_accept()) {
+				continue;
+			}
+			fpm_worker_stop();
+			break;
+		}
+
+		zend_coroutine_t *reader = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
+
+		if (reader == NULL) {
+			zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a connection", (int) getpid());
+			fcgi_close(slot->request, 1, 0);
+			break;
+		}
+
+		reader->internal_entry = fpm_worker_read_connection;
+		reader->extended_data = slot;
+		slot->connection = FPM_WORKER_CONNECTION_READING;
+	}
+
+	fpm_worker_async.acceptor_running = false;
+	fpm_worker_wake_waiter();
+}
+
+static void fpm_worker_start_acceptor(void)
+{
+	zend_coroutine_t *acceptor = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
+
+	if (acceptor == NULL) {
+		zlog(ZLOG_ERROR, "child %d: could not start the coroutine that accepts connections", (int) getpid());
+		fpm_worker_stop();
+		return;
+	}
+
+	acceptor->internal_entry = fpm_worker_accept_connections;
+	fpm_worker_async.acceptor_running = true;
 }
 
 static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handler)
@@ -913,6 +1066,7 @@ static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handl
 
 	coroutine->internal_entry = fpm_worker_serve;
 	coroutine->extended_data = slot;
+	slot->connection = FPM_WORKER_CONNECTION_SERVING;
 	slot->scope = scope;
 	slot->application_ran = false;
 	fpm_request_shown_begin(&slot->shown);
@@ -925,7 +1079,8 @@ static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handl
 }
 
 /* php_worker_handle_request() with requests side by side: true once a request
- * has started, false when the script has to end and no request is left. */
+ * has started, false when the script has to end and no request is left. The
+ * requests come from the connections' coroutines, in the order they were read. */
 static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
 {
 	while (true) {
@@ -933,10 +1088,14 @@ static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
 			fpm_worker.restart = fpm_worker.opcache_restart = true;
 		}
 
-		fpm_worker_slot *slot = fpm_worker_draining() ? NULL : fpm_worker_free_slot();
+		if (!fpm_worker_async.acceptor_running && fpm_worker_may_accept()) {
+			fpm_worker_start_acceptor();
+		}
+
+		fpm_worker_slot *slot = fpm_worker_slot_in(FPM_WORKER_CONNECTION_READY);
 
 		if (slot == NULL) {
-			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0) {
+			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0 && fpm_worker_connections_pending() == 0) {
 				if (fpm_worker_requests_exhausted()) {
 					fpm_worker_stop();
 				}
@@ -949,18 +1108,11 @@ static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
 			continue;
 		}
 
-		fpm_worker_report_idle();
-
-		if (!fpm_worker_accept_into(slot)) {
-			if (EG(exception)) {
-				return false;
-			}
-			continue;
-		}
-
 		if (!fpm_worker_start(slot, handler)) {
 			zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a request", (int) getpid());
 			fcgi_finish_request(slot->request, 1);
+			fpm_worker_release_slot(slot);
+			fpm_worker_report_idle();
 			if (EG(exception)) {
 				return false;
 			}
@@ -991,12 +1143,15 @@ static void fpm_worker_side_by_side_init(int concurrency)
 }
 
 /* A request whose state died with the script gets an error, as a classic
- * request does on a fatal error. Output it already wrote cannot be taken back:
- * then the response only ends. */
-static void fpm_worker_answer_abandoned(fcgi_request *request)
+ * request does on a fatal error; one read but not started gets 503. Output it
+ * already wrote cannot be taken back: then the response only ends. */
+static void fpm_worker_answer_abandoned(fcgi_request *request, bool started)
 {
-	static const char response[] = "Status: 500 Internal Server Error\r\n"
+	static const char failed[] = "Status: 500 Internal Server Error\r\n"
 		"Content-type: text/html; charset=UTF-8\r\n\r\n";
+	static const char unserved[] = "Status: 503 Service Unavailable\r\n"
+		"Content-type: text/html; charset=UTF-8\r\n\r\n";
+	const char *response = started ? failed : unserved;
 
 	/* A coroutine that died while it wrote left part of a record on the wire,
 	 * and the reactor may be gone with the script: no waiting for the client. */
@@ -1007,7 +1162,7 @@ static void fpm_worker_answer_abandoned(fcgi_request *request)
 
 	fcgi_request_set_async(request, false);
 	if (!fcgi_request_wrote(request)) {
-		fcgi_write(request, FCGI_STDOUT, response, sizeof(response) - 1);
+		fcgi_write(request, FCGI_STDOUT, response, strlen(response));
 	}
 	fcgi_finish_request(request, 1);
 	fcgi_request_set_async(request, true);
@@ -1023,11 +1178,20 @@ static void fpm_worker_side_by_side_abandon(void)
 	}
 
 	fpm_worker_async.waiter = NULL;
+	fpm_worker_async.acceptor_waiter = NULL;
+	fpm_worker_async.acceptor_running = false;
 
 	for (int i = 0; i < fpm_worker_async.size; i++) {
 		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
 
+		/* the coroutines of the connections ended with the script */
+		if (slot->connection == FPM_WORKER_CONNECTION_READING) {
+			fcgi_close(slot->request, 1, 0);
+		} else if (slot->connection == FPM_WORKER_CONNECTION_READY) {
+			fpm_worker_answer_abandoned(slot->request, false);
+		}
 		if (slot->scope == NULL) {
+			fpm_worker_release_slot(slot);
 			continue;
 		}
 
@@ -1038,7 +1202,7 @@ static void fpm_worker_side_by_side_abandon(void)
 		} else {
 			zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, it is answered with an error",
 				(int) getpid());
-			fpm_worker_answer_abandoned(slot->request);
+			fpm_worker_answer_abandoned(slot->request, true);
 		}
 		if (slot->request_body_fd >= 0) {
 			close(slot->request_body_fd);
@@ -1049,6 +1213,7 @@ static void fpm_worker_side_by_side_abandon(void)
 		slot->scope = NULL;
 		slot->bound = false;
 		slot->request_body_fd = -1;
+		fpm_worker_release_slot(slot);
 	}
 
 	fpm_worker_async.in_flight = 0;

@@ -108,6 +108,21 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
 void fcgi_request_set_async(fcgi_request *req, bool async);
 /* Something of the response has been written, sent or buffered, since the
  * connection was accepted. */
+#ifndef _WIN32
+/* Takes a connection from the listen socket and reads nothing from it yet:
+ * the request is read by fcgi_read_next_request(). Returns the connection, or
+ * -1 as fcgi_accept_request() does. */
+int fcgi_accept_connection(fcgi_request *req);
+/* Waits for the first record of the next request on the connection the request
+ * holds, as long as for a new connection. False with the connection closed when
+ * the client sent nothing in time or went away; false with the exception set
+ * and the connection open when the wait is cancelled. */
+bool fcgi_wait_next_request(fcgi_request *req);
+/* Reads the request whose first record has arrived. Returns the connection, or
+ * -1 with the connection closed (the client went away or sent garbage), or with
+ * the exception set and the connection open (the read was cancelled). */
+int fcgi_read_next_request(fcgi_request *req);
+#endif
 bool fcgi_request_wrote(const fcgi_request *req);
 /* No coroutine is in the middle of a record of the request and its client
  * takes data at once: the response can be ended without waiting. */
