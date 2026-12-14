@@ -1,0 +1,12 @@
+[global]
+error_log = @DIR@/fpm-w32.log
+pid = @DIR@/fpm-w32.pid
+[w32]
+listen = 127.0.0.1:9103
+listen.backlog = 1024
+user = root
+group = root
+pm = static
+pm.max_children = 2
+worker.script = @DIR@/app/worker.php
+worker.concurrency = 32

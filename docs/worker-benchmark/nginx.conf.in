@@ -1,0 +1,17 @@
+worker_processes 2;
+pid @DIR@/nginx.pid;
+error_log @DIR@/nginx-error.log;
+events { worker_connections 4096; }
+http {
+    access_log off;
+    client_body_temp_path @DIR@/tmp; fastcgi_temp_path @DIR@/tmp; proxy_temp_path @DIR@/tmp; uwsgi_temp_path @DIR@/tmp; scgi_temp_path @DIR@/tmp;
+    upstream classic { server 127.0.0.1:9101; }
+    upstream w1 { server 127.0.0.1:9102; }
+    upstream w32 { server 127.0.0.1:9103; keepalive 64; }
+    server {
+        listen 8090;
+        location /classic { include /etc/nginx/fastcgi_params; fastcgi_param SCRIPT_FILENAME @DIR@/app/classic.php; fastcgi_pass classic; }
+        location /w1 { include /etc/nginx/fastcgi_params; fastcgi_param SCRIPT_FILENAME @DIR@/app/worker.php; fastcgi_pass w1; }
+        location /w32 { include /etc/nginx/fastcgi_params; fastcgi_param SCRIPT_FILENAME @DIR@/app/worker.php; fastcgi_keep_conn on; fastcgi_pass w32; }
+    }
+}
