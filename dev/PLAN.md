@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: S6
+Updated: 2026-12-14 · Active: none
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -59,7 +59,7 @@ Tests: interleaved
       (nginx answers 502 to a POST); eviction is per child, so several children may
       close a connection each for one new client; eviction takes about 0.5–1 s
 
-## S6 — A request's own global variables
+## S6 — A request's own global variables [done]
 
 Goal: what a request writes through `$GLOBALS` or `global` reaches neither the worker
 script nor another request, with `worker.concurrency` 1 and above (Edmond, 2026-12-14).
@@ -67,7 +67,7 @@ Done when: the step's test passes; the FPM suite and the concurrency 4 run have 
 new failures.
 Tests: interleaved
 
-- [ ] S6.1 A request runs on its own copy of the global symbol table
+- [x] S6.1 A request runs on its own copy of the global symbol table (2bbc5500cd6, 900f06e78f4)
       a core entry `core.globals` before `core.superglobals`: when the request is
       ready it gets a copy of the script's table (CVs and references dereferenced,
       objects shared); suspend and resume swap the tables; at the end the request's
@@ -82,15 +82,19 @@ Tests: interleaved
       unchanged after the loop
       tier: T2 · role: Critic
       known: a coroutine that outlives its request writes to the table of whatever
-      runs (the script's with concurrency above 1), as with the rest of request state
+      runs (the script's with concurrency above 1), as with the rest of request state;
+      the tables of requests the script died under are freed after the engine's
+      destructors, which run their objects' destructors with the script's globals; a
+      destructor that writes a global again each time is cut off after 8 rounds and
+      its table kept to the script's end
 
-## S7 — Build guide of the branch
+## S7 — Build guide of the branch [done]
 
 Goal: the README of the branch says how to get, build, configure and test it.
 Done when: following it in a fresh clone builds `php-fpm`, which answers through
 nginx, kept connections included.
 
-- [ ] S7.1 README: both repositories and their branches, build order, `configure`
+- [x] S7.1 README: both repositories and their branches, build order, `configure` (900f06e78f4)
       flags, pool directives, a worker script, nginx with `fastcgi_keep_conn`, the
       tests, known limits
       done: as the stage's Done when
