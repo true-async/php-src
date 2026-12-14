@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: none
+Updated: 2026-12-14 · Active: S6
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -10,8 +10,7 @@ Sources taken: the request state registry (jwage/php-src PR 2, `topic/request-st
 and the FPM worker mode (jwage/php-src PR 8, `topic/fpm-worker`), with the author's
 scheduler (`main/php_scheduler.c`), IO wait hook and offload pool replaced by the ABI.
 
-Not delivered: isolation of `$GLOBALS`, `static` and class static properties per
-Scope; worker threads (`worker.threads`).
+Not delivered: isolation of `static` and class static properties per Scope; worker threads (`worker.threads`).
 
 Where: branch `true-async-fpm` of php-src and of php-async, experimental (Edmond,
 2026-12-13: free to change anything there). `worker.concurrency > 1` needs PHP built
@@ -59,3 +58,40 @@ Tests: interleaved
       and closing an idle connection races a request the client just sent on it
       (nginx answers 502 to a POST); eviction is per child, so several children may
       close a connection each for one new client; eviction takes about 0.5–1 s
+
+## S6 — A request's own global variables
+
+Goal: what a request writes through `$GLOBALS` or `global` reaches neither the worker
+script nor another request, with `worker.concurrency` 1 and above (Edmond, 2026-12-14).
+Done when: the step's test passes; the FPM suite and the concurrency 4 run have no
+new failures.
+Tests: interleaved
+
+- [ ] S6.1 A request runs on its own copy of the global symbol table
+      a core entry `core.globals` before `core.superglobals`: when the request is
+      ready it gets a copy of the script's table (CVs and references dereferenced,
+      objects shared); suspend and resume swap the tables; at the end the request's
+      destructors run on its own table, then the script's table comes back; the
+      script's table keeps the superglobal names with empty arrays; whether a
+      request has its own table is request state; a registry `discard` releases a
+      suspended request when the script dies
+      done: a test with concurrency 1 and 2: a write to `$GLOBALS['x']` and to a
+      `global $y`, and one from a destructor, reaches neither an overlapping nor the
+      next request; `$_REQUEST` is there in the second request; a fatal error with a
+      suspended request leaves no leak in a debug build; the script's own globals are
+      unchanged after the loop
+      tier: T2 · role: Critic
+      known: a coroutine that outlives its request writes to the table of whatever
+      runs (the script's with concurrency above 1), as with the rest of request state
+
+## S7 — Build guide of the branch
+
+Goal: the README of the branch says how to get, build, configure and test it.
+Done when: following it in a fresh clone builds `php-fpm`, which answers through
+nginx, kept connections included.
+
+- [ ] S7.1 README: both repositories and their branches, build order, `configure`
+      flags, pool directives, a worker script, nginx with `fastcgi_keep_conn`, the
+      tests, known limits
+      done: as the stage's Done when
+      tier: T1
