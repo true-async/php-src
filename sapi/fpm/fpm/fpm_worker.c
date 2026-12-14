@@ -663,8 +663,11 @@ static void fpm_worker_release_slot(fpm_worker_slot *slot)
 	fpm_worker_wake(&fpm_worker_async.acceptor_waiter);
 }
 
+static bool fpm_worker_spawn_reader(fpm_worker_slot *slot);
+
 /* The request ended and its client keeps the connection: it waits for the next
- * one, without counting as busy. The worker script starts its coroutine. */
+ * one, without counting as busy, in a coroutine of its own. While the script
+ * ends, the next run starts that coroutine. */
 static void fpm_worker_keep_connection(fpm_worker_slot *slot)
 {
 	if (slot->taken) {
@@ -676,6 +679,11 @@ static void fpm_worker_keep_connection(fpm_worker_slot *slot)
 	slot->kept = true;
 	slot->evict = false;
 	slot->kept_order = ++fpm_worker_async.kept_order;
+
+	if (!ZEND_ASYNC_GRACEFUL_SHUTDOWN && !fpm_worker_spawn_reader(slot)) {
+		fcgi_close(slot->request, 1, 0);
+		fpm_worker_release_slot(slot);
+	}
 }
 
 static void fpm_worker_stop_terminate_timer(fpm_worker_slot *slot)
@@ -966,15 +974,17 @@ static fpm_worker_slot *fpm_worker_slot_in(fpm_worker_connection connection)
 	return found;
 }
 
-/* Connections taken that have not started a request yet */
+/* Connections taken that are to start a request: a kept connection that waits
+ * for its next one is not, it may stay silent until its client closes it. */
 static int fpm_worker_connections_pending(void)
 {
 	int pending = 0;
 
 	for (int i = 0; i < fpm_worker_async.size; i++) {
-		fpm_worker_connection connection = fpm_worker_async.slots[i].connection;
+		const fpm_worker_slot *slot = &fpm_worker_async.slots[i];
 
-		if (connection == FPM_WORKER_CONNECTION_READING || connection == FPM_WORKER_CONNECTION_READY) {
+		if (slot->connection == FPM_WORKER_CONNECTION_READY
+				|| (slot->connection == FPM_WORKER_CONNECTION_READING && (slot->taken || !slot->kept))) {
 			pending++;
 		}
 	}
@@ -1060,9 +1070,11 @@ static void fpm_worker_read_connection(void)
 	fpm_worker_wake_waiter();
 }
 
+/* The coroutine runs in the worker script's Scope, whoever spawns it: a request
+ * that keeps its connection spawns it as it ends. */
 static bool fpm_worker_spawn_reader(fpm_worker_slot *slot)
 {
-	zend_coroutine_t *reader = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
+	zend_coroutine_t *reader = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_MAIN_SCOPE);
 
 	if (reader == NULL) {
 		zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a connection", (int) getpid());
@@ -1147,7 +1159,7 @@ static void fpm_worker_accept_connections(void)
 
 static void fpm_worker_start_acceptor(void)
 {
-	zend_coroutine_t *acceptor = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
+	zend_coroutine_t *acceptor = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_MAIN_SCOPE);
 
 	if (acceptor == NULL) {
 		zlog(ZLOG_ERROR, "child %d: could not start the coroutine that accepts connections", (int) getpid());

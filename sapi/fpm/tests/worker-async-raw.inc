@@ -23,22 +23,36 @@ function worker_async_raw_params(array $params): string
     return $out;
 }
 
-/* BEGIN_REQUEST, PARAMS and an empty STDIN for a GET of script with query;
- * keep asks the server to keep the connection open (FCGI_KEEP_CONN) */
-function worker_async_raw_request(string $script, string $query, bool $keep = false): string
+/* BEGIN_REQUEST, PARAMS and STDIN for a GET of script with query, or a POST
+ * when there is a body; keep asks the server to keep the connection open
+ * (FCGI_KEEP_CONN); a body sent without CONTENT_LENGTH is sent as a stream is */
+function worker_async_raw_request(string $script, string $query, bool $keep = false, ?string $body = null,
+    bool $contentLength = true): string
 {
-    $params = worker_async_raw_params([
+    $params = [
         'GATEWAY_INTERFACE' => 'FastCGI/1.0',
-        'REQUEST_METHOD' => 'GET',
+        'REQUEST_METHOD' => $body === null ? 'GET' : 'POST',
         'SCRIPT_FILENAME' => $script,
         'SCRIPT_NAME' => '/' . basename($script),
         'QUERY_STRING' => $query,
         'REQUEST_URI' => '/' . basename($script) . '?' . $query,
         'SERVER_PROTOCOL' => 'HTTP/1.1',
-    ]);
+    ];
+    if ($body !== null) {
+        $params['CONTENT_TYPE'] = 'application/octet-stream';
+        if ($contentLength) {
+            $params['CONTENT_LENGTH'] = (string) strlen($body);
+        }
+    }
+    $stdin = '';
+    foreach (str_split($body ?? '', 1000) as $chunk) {
+        if ($chunk !== '') {
+            $stdin .= worker_async_raw_record(5, $chunk);
+        }
+    }
     return worker_async_raw_record(1, "\0\1" . ($keep ? "\1" : "\0") . "\0\0\0\0\0")
-        . worker_async_raw_record(4, $params) . worker_async_raw_record(4, '')
-        . worker_async_raw_record(5, '');
+        . worker_async_raw_record(4, worker_async_raw_params($params)) . worker_async_raw_record(4, '')
+        . $stdin . worker_async_raw_record(5, '');
 }
 
 /* The STDOUT of the response, or null when the server closed the connection

@@ -239,6 +239,8 @@ struct _fcgi_request {
 	bool           accept_only;
 	/* zend_hrtime() after which a read gives up; 0: none */
 	zend_hrtime_t  read_deadline;
+	/* bytes of a stale FCGI_STDIN record still to skip, see fcgi_skip_stale_stdin() */
+	size_t         stale_stdin;
 
 	int            has_env;
 	fcgi_hash      env;
@@ -959,7 +961,8 @@ static bool fcgi_wait_for(const fcgi_request *req, int events)
 		if (ret > 0) {
 			return true;
 		}
-		if (ret < 0 && errno != EINTR) {
+		/* a wait in the reactor may report its timeout so */
+		if (ret < 0 && errno != EINTR && (errno != ETIMEDOUT || EG(exception))) {
 			return false;
 		}
 	}
@@ -1459,6 +1462,7 @@ void fcgi_close(fcgi_request *req, int force, int destroy)
 #ifdef TCP_NODELAY
 		req->nodelay = 0;
 #endif
+		req->stale_stdin = 0;
 		req->fd = -1;
 		/* a partially read STDIN record does not outlive its connection */
 		req->in_len = 0;
@@ -1539,27 +1543,52 @@ int fcgi_accept_connection(fcgi_request *req)
 	return fd;
 }
 
-/* What is left of the last request on a kept connection: the empty FCGI_STDIN
- * record that ends a body nobody read. It is no sign of a next request.
- * Consumes it and returns true if that is all that arrived. */
-static bool fcgi_skip_stdin_end(fcgi_request *req)
+/* What is left of the last request on a kept connection: the FCGI_STDIN
+ * records of a body nobody read, at least the empty one that ends it. They are
+ * no sign of a next request, which starts with FCGI_BEGIN_REQUEST. Skips what
+ * has arrived of them without waiting; true if nothing else has arrived. */
+static bool fcgi_skip_stale_stdin(fcgi_request *req)
 {
-	fcgi_header hdr;
+	unsigned char buf[4096];
 
-	if (recv(req->fd, (void *) &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT) != sizeof(hdr)
-			|| hdr.type != FCGI_STDIN || hdr.contentLengthB1 != 0 || hdr.contentLengthB0 != 0) {
-		return false;
+	while (1) {
+		if (req->stale_stdin > 0) {
+			ssize_t n = recv(req->fd, buf, MIN(req->stale_stdin, sizeof(buf)), MSG_DONTWAIT);
+
+			if (n <= 0) {
+				/* end of stream: the read that follows finds it */
+				return n < 0 && FCGI_WOULD_BLOCK(errno);
+			}
+			req->stale_stdin -= n;
+			continue;
+		}
+
+		fcgi_header hdr;
+		ssize_t n = recv(req->fd, (void *) &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+
+		if (n < 0 && FCGI_WOULD_BLOCK(errno)) {
+			return true;
+		}
+		if (n != sizeof(hdr) || hdr.type != FCGI_STDIN) {
+			return false;
+		}
+		if (recv(req->fd, (void *) &hdr, sizeof(hdr), MSG_DONTWAIT) != sizeof(hdr)) {
+			return false;
+		}
+		req->stale_stdin = ((hdr.contentLengthB1 << 8) | hdr.contentLengthB0) + hdr.paddingLength;
 	}
-
-	size_t length = sizeof(hdr) + hdr.paddingLength;
-	unsigned char buf[sizeof(hdr) + 255];
-
-	return recv(req->fd, buf, length, MSG_DONTWAIT) == (ssize_t) length;
 }
 
 bool fcgi_wait_next_request(fcgi_request *req, bool kept)
 {
 	zend_hrtime_t deadline = kept ? 0 : zend_hrtime() + (zend_hrtime_t) FCGI_FIRST_RECORD_TIMEOUT * 1000000;
+
+	/* the rest of a body record the last request read part of */
+	if (req->in_len > 0) {
+		req->stale_stdin = req->in_len + req->in_pad;
+		req->in_len = 0;
+		req->in_pad = 0;
+	}
 
 	while (1) {
 		int timeout = FCGI_IDLE_INTERVAL;
@@ -1583,10 +1612,14 @@ bool fcgi_wait_next_request(fcgi_request *req, bool kept)
 			if (!(ret & POLLIN)) {
 				break;
 			}
-			if (fcgi_skip_stdin_end(req)) {
+			if (fcgi_skip_stale_stdin(req)) {
 				continue;
 			}
 			return true;
+		}
+		/* a wait in the reactor may report its timeout so */
+		if (ret < 0 && errno == ETIMEDOUT && !EG(exception)) {
+			ret = 0;
 		}
 		if (ret < 0 && (errno != EINTR || EG(exception))) {
 			/* a cancelled wait leaves the connection to whoever cancelled it */
@@ -1720,7 +1753,7 @@ int fcgi_accept_request(fcgi_request *req)
 							break;
 						}
 						if (php_pollfd_for_ms(req->listen_socket, POLLIN, req->idle ? FCGI_IDLE_INTERVAL : 1000) < 0
-								&& errno != EINTR) {
+								&& errno != EINTR && (errno != ETIMEDOUT || EG(exception))) {
 							/* e.g. the coroutine that waits is cancelled */
 							return -1;
 						}

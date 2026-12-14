@@ -61,6 +61,19 @@ for ($i = 1; $i <= 3; $i++) {
 echo 'one child: ', count(array_unique($pids)) === 1 ? 'ok' : 'FAILED ' . json_encode($pids), "\n";
 echo 'connections kept: ', !worker_async_raw_is_closed($a) && !worker_async_raw_is_closed($b) ? 'ok' : 'FAILED', "\n";
 
+// a body the handler does not read stays behind on the connection: the next
+// request on it is served all the same, with and without CONTENT_LENGTH;
+// b is used here, so that a stays the connection idle longest
+foreach ([true, false] as $contentLength) {
+    fwrite($b, worker_async_raw_request($script, 'id=post', keep: true, body: str_repeat('x', 5000),
+        contentLength: $contentLength));
+    $first = worker_async_raw_body(worker_async_raw_response($b));
+    $ask($b, 'after');
+    $after = worker_async_raw_body(worker_async_raw_response($b));
+    echo 'after an unread body', $contentLength ? '' : ' of no length', ': ',
+        [$first, $after] === ["post {$pids[0]}", "after {$pids[0]}"] ? 'ok' : 'FAILED ' . json_encode([$first, $after]), "\n";
+}
+
 // both slots hold an idle kept connection: a new client is served all the same,
 // and the connection idle longest made room for it
 $start = hrtime(true);
@@ -87,6 +100,8 @@ a3
 b3
 one child: ok
 connections kept: ok
+after an unread body: ok
+after an unread body of no length: ok
 new %d
 new client in time: ok
 longest idle closed: ok
