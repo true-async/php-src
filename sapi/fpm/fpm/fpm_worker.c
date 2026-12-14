@@ -1612,6 +1612,9 @@ static void fpm_worker_fail_request(const char *script)
 	if (fpm_worker_accept(NULL)) {
 		zlog(ZLOG_ERROR, "worker script '%s' did not call php_worker_handle_request()", script);
 		SG(sapi_headers).http_response_code = 500;
+		/* A kept connection would hold the child at its next failed boot, while the
+		 * web server's other connections wait for it: each failure answers one. */
+		fcgi_request_set_keep(fpm_worker.request, 0);
 		fpm_worker_end_request(false);
 		fpm_worker_enter_idle();
 	}

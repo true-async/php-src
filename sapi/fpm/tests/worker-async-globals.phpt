@@ -17,6 +17,24 @@ file_put_contents($script, <<<PHP
 \$flag = '$flag';
 PHP . <<<'PHP'
 
+class Seen
+{
+    public function __destruct()
+    {
+        global $x;
+
+        file_put_contents($GLOBALS['flag'] . '.seen', json_encode([$x, $GLOBALS['fresh'] ?? null]));
+    }
+}
+
+class Failing
+{
+    public function __destruct()
+    {
+        trigger_error('destructor failed', E_USER_ERROR);
+    }
+}
+
 class Mark
 {
     public function __destruct()
@@ -50,6 +68,13 @@ while (php_worker_handle_request(function () {
     if (isset($_GET['fatal'])) {
         ini_set('memory_limit', '16M');
         str_repeat('x', 32 * 1024 * 1024);
+    }
+    if (isset($_GET['seen'])) {
+        // destroyed after Mark: it still sees the request's globals
+        $GLOBALS['a_seen'] = new Seen();
+    }
+    if (isset($_GET['failing'])) {
+        $GLOBALS['a_failing'] = new Failing();
     }
     if (isset($_GET['stop'])) {
         touch($GLOBALS['flag']);
@@ -95,6 +120,15 @@ EOT;
     $check('first request', 'a', $body($tester->request(query: 'id=a')));
     $check('next request', 'b', $body($tester->request(query: 'id=b')));
 
+    // the destructors of a request's globals run on its own table
+    @unlink(__DIR__ . '/worker-async-globals.stop.seen');
+    $tester->request(query: 'id=s&seen=1');
+    echo 'destructor sees the request: ', @file_get_contents(__DIR__ . '/worker-async-globals.stop.seen'), "\n";
+
+    // a destructor that fails does not leave the tables swapped
+    $tester->request(query: 'id=t&failing=1');
+    $check('after a failing destructor', 'u', $body($tester->request(query: 'id=u')));
+
     if ($concurrency > 1) {
         $responses = $tester->multiRequest([
             ['query' => 'id=c&wait=1'],
@@ -127,6 +161,7 @@ EOT;
 
     $tester->terminate();
     $tester->expectNoLogPattern('/script globals changed|leak|Freeing 0x/i');
+    @unlink(__DIR__ . '/worker-async-globals.stop.seen');
     $tester->close();
 };
 
@@ -141,9 +176,13 @@ Done
 one at a time
 first request: ok
 next request: ok
+destructor sees the request: ["s","s"]
+after a failing destructor: ok
 side by side
 first request: ok
 next request: ok
+destructor sees the request: ["s","s"]
+after a failing destructor: ok
 overlapping request: ok
 other overlapping request: ok
 fatal error: 500 Internal Server Error, 500 Internal Server Error
@@ -159,4 +198,5 @@ require_once "tester.inc";
 FPM\Tester::clean();
 @unlink(__DIR__ . '/worker-async-globals.worker.src.php');
 @unlink(__DIR__ . '/worker-async-globals.stop');
+@unlink(__DIR__ . '/worker-async-globals.stop.seen');
 ?>

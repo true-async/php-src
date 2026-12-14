@@ -2002,6 +2002,11 @@ void php_request_shutdown(void *dummy)
 	// After that, all functions must work synchronously and follow only the synchronous path.
 	ZEND_ASYNC_DEACTIVATE;
 
+	/* request state set aside for requests that never ran again: every destructor has run */
+	zend_try {
+		php_request_state_release();
+	} zend_end_try();
+
 	/* 3. Flush all output buffers */
 	zend_try {
 		php_output_end_all();

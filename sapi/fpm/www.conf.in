@@ -436,8 +436,9 @@ pm.max_spare_servers = 3
 ;
 ; Superglobals, headers, output buffers, sessions, shutdown functions, request
 ; bodies and ini_set() changes made by a request are reset between requests.
-; Objects, static variables, globals and open connections are kept, so the
-; application has to be written for that. Reload FPM to pick up changed code, and consider setting
+; Objects, static variables and open connections are kept, so the application
+; has to be written for that. Global variables are copied for each request:
+; what a request writes to them is dropped when it ends. Reload FPM to pick up changed code, and consider setting
 ; pm.max_requests to bound memory leaks.
 ; Note: the script boots before the first request, so it sees env[] variables
 ;       but not the parameters sent by the web server.
@@ -445,8 +446,9 @@ pm.max_spare_servers = 3
 ; Default Value: not set
 ;worker.script = /var/www/app/worker-app.php
 
-; Async worker mode: how many requests one child runs at once. Not supported
-; yet: a value above 1 is refused. Needs worker.script.
+; Async worker mode: how many requests one child runs at once, each in a
+; coroutine of the TrueAsync extension. A value above 1 needs PHP built with
+; --enable-async-request-switch. Needs worker.script.
 ; Default Value: 1 (one request at a time).
 ;worker.concurrency = 1
 

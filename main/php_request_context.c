@@ -856,20 +856,69 @@ static void php_request_globals_resume(const void *state)
 	}
 }
 
-static void php_request_globals_destroy(HashTable *table)
-{
-	/* after a fatal error no destructor runs: the engine shutdown frees the memory */
-	if (!CG(unclean_shutdown)) {
-		zend_hash_graceful_reverse_destroy(table);
-	}
+/* Tables of requests that will never run again, freed by php_request_state_release()
+ * once the engine shutdown has run every destructor: no user code runs while the
+ * worker script dies or after. Per thread, in the memory of the engine request. */
+ZEND_TLS HashTable **php_request_dropped_globals = NULL;
+ZEND_TLS uint32_t php_request_dropped_count = 0;
 
-	efree(table);
+static void php_request_globals_drop(HashTable *table)
+{
+	php_request_dropped_globals = erealloc(php_request_dropped_globals,
+		(php_request_dropped_count + 1) * sizeof(HashTable *));
+	php_request_dropped_globals[php_request_dropped_count++] = table;
 }
 
-/* The destructors of the request's variables run while its own table is
- * EG(symbol_table): what they write is the request's too, and goes with it. A
- * destructor may give way to another request; the table stays the request's until
- * the script's comes back. */
+PHPAPI void php_request_state_release(void)
+{
+	for (uint32_t i = 0; i < php_request_dropped_count; i++) {
+		zend_hash_destroy(php_request_dropped_globals[i]);
+		efree(php_request_dropped_globals[i]);
+	}
+
+	if (php_request_dropped_globals != NULL) {
+		efree(php_request_dropped_globals);
+	}
+	php_request_dropped_globals = NULL;
+	php_request_dropped_count = 0;
+}
+
+static int php_request_globals_call_destructor(zval *value)
+{
+	if (Z_TYPE_P(value) == IS_INDIRECT) {
+		value = Z_INDIRECT_P(value);
+	}
+
+	return Z_TYPE_P(value) == IS_OBJECT && Z_REFCOUNT_P(value) == 1 ? ZEND_HASH_APPLY_REMOVE : ZEND_HASH_APPLY_KEEP;
+}
+
+/* Empties the request's table while it is EG(symbol_table), as the engine shutdown
+ * does: the objects only the table holds first, last added first, then the rest.
+ * A destructor sees the request's globals, and what it writes is the request's
+ * too. A destructor may give way to another request: the tables are swapped by
+ * value, and this one is back in place when it goes on. */
+static bool php_request_globals_empty_in_place(void)
+{
+	uint32_t symbols;
+
+	do {
+		symbols = zend_hash_num_elements(&EG(symbol_table));
+		zend_hash_reverse_apply(&EG(symbol_table), php_request_globals_call_destructor);
+	} while (symbols != zend_hash_num_elements(&EG(symbol_table)));
+
+	/* a destructor that writes a global again, round after round, is cut off */
+	for (int round = 0; round < 8 && zend_hash_num_elements(&EG(symbol_table)) > 0; round++) {
+		/* the table is read again after each delete: a destructor may have grown it */
+		for (uint32_t idx = EG(symbol_table).nNumUsed; idx-- > 0;) {
+			if (idx < EG(symbol_table).nNumUsed && Z_TYPE(EG(symbol_table).arData[idx].val) != IS_UNDEF) {
+				zend_hash_del_bucket(&EG(symbol_table), EG(symbol_table).arData + idx);
+			}
+		}
+	}
+
+	return zend_hash_num_elements(&EG(symbol_table)) == 0;
+}
+
 static void php_request_globals_reset(php_request_reset_phase phase, bool others_running)
 {
 	(void) others_running;
@@ -878,19 +927,24 @@ static void php_request_globals_reset(php_request_reset_phase phase, bool others
 		return;
 	}
 
-	/* a destructor that writes a global again, round after round, is cut off */
-	for (int round = 0; round < 8 && zend_hash_num_elements(&EG(symbol_table)) > 0; round++) {
-		HashTable *ending = php_request_globals_take();
+	bool emptied = false;
 
-		php_request_globals_init_empty(8);
-		php_request_globals_destroy(ending);
-	}
+	zend_try {
+		emptied = php_request_globals_empty_in_place();
+	} zend_end_try();
 
-	HashTable *left = php_request_globals_take();
+	/* the script's table comes back whatever a destructor did; what is left of the
+	 * request's goes with the script, without running more of its code */
+	HashTable *request = php_request_globals_take();
 
 	php_request_globals_put(php_request_script_globals);
 	php_request_script_globals = NULL;
-	php_request_globals_destroy(left);
+	if (emptied) {
+		zend_hash_destroy(request);
+		efree(request);
+	} else {
+		php_request_globals_drop(request);
+	}
 }
 
 static void php_request_globals_discard(void *state)
@@ -898,7 +952,7 @@ static void php_request_globals_discard(void *state)
 	php_request_globals_state *saved = state;
 
 	if (saved->globals != NULL) {
-		php_request_globals_destroy(saved->globals);
+		php_request_globals_drop(saved->globals);
 		saved->globals = NULL;
 	}
 }
@@ -909,11 +963,9 @@ PHPAPI void php_request_state_abandon(void)
 		return;
 	}
 
-	HashTable *request = php_request_globals_take();
-
+	php_request_globals_drop(php_request_globals_take());
 	php_request_globals_put(php_request_script_globals);
 	php_request_script_globals = NULL;
-	php_request_globals_destroy(request);
 }
 
 /* 8. connection status and exit status ------------------------------------------------------- */

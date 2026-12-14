@@ -102,9 +102,10 @@ typedef struct _php_request_state_ops {
 	 * state is current: start what the request asks for by configuration, such as
 	 * session.auto_start. Optional */
 	void (*ready)(void);
-	/* releases what a suspended request holds when it will never be resumed: the
-	 * worker script died under it. Optional; an entry without it leaves its state
-	 * to the end of the engine request */
+	/* gives up what a suspended request holds when it will never be resumed: the
+	 * worker script died under it. Runs no user code: what holds objects is kept
+	 * until php_request_state_release(). Optional; an entry without it leaves its
+	 * state to the end of the engine request */
 	void (*discard)(void *state);
 	/* PHP_REQUEST_STATE_* */
 	unsigned int flags;
@@ -178,6 +179,10 @@ PHPAPI void php_request_state_ready(void);
  * request alone goes, and the script's own state comes back (the global
  * variables). Before the engine request shuts down. */
 PHPAPI void php_request_state_abandon(void);
+/* The engine request ends and every destructor has run: what was set aside for
+ * requests that never ran again (php_request_state_abandon(),
+ * php_request_context_discard()) is freed. Called by php_request_shutdown(). */
+PHPAPI void php_request_state_release(void);
 /* Set while a request's own ini values are put back: they were valid when it
  * set them, so settings that ini_set() refuses (session.save_handler=user) are
  * accepted */

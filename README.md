@@ -7,6 +7,134 @@
     </a>
 </div>
 
+# This branch: FPM worker mode on TrueAsync (experimental)
+
+Branch `true-async-fpm` adds a worker mode to PHP-FPM: a pool runs one PHP
+script, `worker.script`, that boots once and then serves request after request
+with `php_worker_handle_request()`. With `worker.concurrency` above 1 a child
+serves several requests at once: each request is a coroutine of the
+[TrueAsync](https://github.com/true-async/php-async) extension in its own
+Scope, and FastCGI input and output wait in its reactor. The worker mode and the
+request state registry come from jwage/php-src (PR 2 and PR 8), with their
+scheduler replaced by the TrueAsync ABI (`Zend/zend_async_API.h`).
+
+The rest of this file is the upstream README.
+
+## Getting the sources
+
+Both repositories have a branch `true-async-fpm`. The extension goes into
+`ext/async` of the PHP tree:
+
+```bash
+git clone --branch true-async-fpm https://github.com/true-async/php-src.git
+git clone --branch true-async-fpm https://github.com/true-async/php-async.git php-src/ext/async
+```
+
+## Building
+
+Besides the usual PHP build dependencies (see [Building PHP source code](#building-php-source-code)
+below) the extension needs libuv 1.45 or newer. On Ubuntu or Debian:
+
+```bash
+sudo apt install -y pkg-config build-essential autoconf bison re2c libxml2-dev libsqlite3-dev libuv1-dev
+```
+
+In order: generate `configure` (the extension is picked up from `ext/async`),
+configure, build.
+
+```bash
+cd php-src
+./buildconf --force
+./configure --enable-fpm --enable-async --enable-async-request-switch
+make -j"$(nproc)"
+```
+
+`--enable-async-request-switch` builds the engine hook that moves a request's
+state in and out when coroutines of different requests take turns; without it
+`worker.concurrency` above 1 is refused. Add `--enable-debug` for a debug build.
+The binaries are `sapi/fpm/php-fpm` and `sapi/cli/php`; `make install` installs
+them.
+
+## A worker pool
+
+The script boots once, then hands each request to a callable. The handler sees
+the request's superglobals, headers, output and session as in a classic
+request:
+
+```php
+<?php
+// /var/www/app/worker.php
+$app = require __DIR__ . '/bootstrap.php';
+
+while (php_worker_handle_request(function () use ($app) {
+    $app->handle($_SERVER, $_GET, $_POST);
+})) {
+}
+```
+
+```ini
+[app]
+listen = 127.0.0.1:9000
+pm = static
+pm.max_children = 4
+pm.max_requests = 10000
+worker.script = /var/www/app/worker.php
+; requests one child runs at once; 1 serves them one at a time
+worker.concurrency = 16
+```
+
+With nginx, `fastcgi_keep_conn on` keeps connections to FPM open; a child
+reuses them for the next requests:
+
+```nginx
+upstream php_workers {
+    server 127.0.0.1:9000;
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+    location / {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/app/worker.php;
+        fastcgi_keep_conn on;
+        fastcgi_pass php_workers;
+    }
+}
+```
+
+What a request changes and what it shares: superglobals, headers, output
+buffers, the session, ini values, error and exception handlers, shutdown
+functions and global variables (`$GLOBALS`, `global`) belong to the request and
+go when it ends. Objects the script holds, static variables and static
+properties, classes and functions, and open connections are shared by every
+request of the child, as they are across requests one at a time.
+
+## Tests
+
+```bash
+TEST_PHP_EXECUTABLE=sapi/cli/php sapi/cli/php run-tests.php -j4 sapi/fpm/tests
+TEST_FPM_WORKER_CONCURRENCY=4 TEST_PHP_EXECUTABLE=sapi/cli/php sapi/cli/php run-tests.php -j4 sapi/fpm/tests/worker-*.phpt
+```
+
+The FPM tests talk FastCGI to FPM directly, not through a web server. Run as
+root they need `TEST_FPM_RUN_AS_ROOT=1`. `TEST_FPM_WORKER_CONCURRENCY` runs the
+worker mode tests with requests side by side; the tests named
+`worker-async-*` always do.
+
+## Known limits
+
+- `max_execution_time` is not enforced in worker mode;
+  `request_terminate_timeout` is, per request.
+- Static variables and static properties are not isolated per request.
+- A coroutine that outlives its request runs with no request, or with another
+  request's state.
+- On a fatal error the output of the script's own shutdown functions does not
+  reach the response.
+- A child with only idle kept connections shows as Idle on the scoreboard, so
+  `ondemand` and `dynamic` may stop it while nginx is about to send on one of
+  them.
+
 # The PHP Interpreter
 
 PHP is a popular general-purpose scripting language that is especially suited to
