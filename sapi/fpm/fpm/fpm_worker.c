@@ -282,6 +282,12 @@ static bool fpm_worker_opcache_wants_restart(void)
 	return served && zend_accel_request_is_uncached();
 }
 
+/* The child is about to exit: what it accepted is served or closed, not kept. */
+static bool fpm_worker_leaving(void)
+{
+	return fpm_worker.stop || fcgi_in_shutdown() || fpm_worker_requests_exhausted();
+}
+
 static bool fpm_worker_accept_idle(void)
 {
 	if (fpm_worker_opcache_wants_restart()) {
@@ -420,6 +426,10 @@ typedef struct {
 	fpm_worker_connection connection;
 	/* the request is being read or waits: the child is busy with it */
 	bool taken;
+	/* the coroutine of the connection runs: it ends with the script that spawned it */
+	bool reader_running;
+	/* the script ended while the request was half read: closed once the reactor is gone */
+	bool close_after_script;
 	/* the order requests became ready in, which is the order they start in */
 	uint64_t ready_order;
 	/* the request's Scope; NULL unless the request runs */
@@ -940,6 +950,21 @@ static int fpm_worker_connections_pending(void)
 	return pending;
 }
 
+/* A connection's request is being read: the read is bounded, but cutting it
+ * would lose the request. */
+static bool fpm_worker_reading_taken(void)
+{
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		const fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot->connection == FPM_WORKER_CONNECTION_READING && slot->taken) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /* A connection taken now could start a request: the child is not draining and
  * the connections already taken do not use up pm.max_requests. */
 static bool fpm_worker_may_accept(void)
@@ -957,25 +982,38 @@ static bool fpm_worker_accept_connection_idle(void)
 	return fpm_worker_may_accept() && fpm_worker_accept_idle();
 }
 
+static bool fpm_worker_reading_idle(void)
+{
+	return !fpm_worker_leaving();
+}
+
 /* The coroutine of a connection: waits for its request and reads the FastCGI
  * parameters, so that a slow client holds up no one else. */
 static void fpm_worker_read_connection(void)
 {
 	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
 
-	if (fcgi_wait_next_request(slot->request)) {
+	fcgi_request_set_idle_hook(slot->request, fpm_worker_reading_idle);
+	bool arrived = fcgi_wait_next_request(slot->request);
+	fcgi_request_set_idle_hook(slot->request, NULL);
+
+	if (arrived) {
 		slot->taken = true;
 		fpm_worker_async.taken++;
 		if (fcgi_read_next_request(slot->request) >= 0) {
 			fcgi_request_set_keep(slot->request, 0);
 			slot->connection = FPM_WORKER_CONNECTION_READY;
 			slot->ready_order = ++fpm_worker_async.ready_order;
+			slot->reader_running = false;
 			fpm_worker_wake_waiter();
 			return;
 		}
 	}
 
-	/* the script ends: fpm_worker_side_by_side_abandon() closes the connection */
+	slot->reader_running = false;
+
+	/* the script ends: fpm_worker_side_by_side_abandon() keeps the connection
+	 * for the next run of the script, or closes it if it was half read */
 	if (EG(exception)) {
 		return;
 	}
@@ -983,6 +1021,23 @@ static void fpm_worker_read_connection(void)
 	fpm_worker_release_slot(slot);
 	fpm_worker_report_idle();
 	fpm_worker_wake_waiter();
+}
+
+static bool fpm_worker_spawn_reader(fpm_worker_slot *slot)
+{
+	zend_coroutine_t *reader = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
+
+	if (reader == NULL) {
+		zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a connection", (int) getpid());
+		return false;
+	}
+
+	reader->internal_entry = fpm_worker_read_connection;
+	reader->extended_data = slot;
+	slot->connection = FPM_WORKER_CONNECTION_READING;
+	slot->reader_running = true;
+
+	return true;
 }
 
 /* The coroutine that takes connections from the listen socket while a slot is
@@ -1017,17 +1072,10 @@ static void fpm_worker_accept_connections(void)
 			break;
 		}
 
-		zend_coroutine_t *reader = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_CURRENT_SCOPE);
-
-		if (reader == NULL) {
-			zlog(ZLOG_ERROR, "child %d: could not start a coroutine for a connection", (int) getpid());
+		if (!fpm_worker_spawn_reader(slot)) {
 			fcgi_close(slot->request, 1, 0);
 			break;
 		}
-
-		reader->internal_entry = fpm_worker_read_connection;
-		reader->extended_data = slot;
-		slot->connection = FPM_WORKER_CONNECTION_READING;
 	}
 
 	fpm_worker_async.acceptor_running = false;
@@ -1092,10 +1140,26 @@ static bool fpm_worker_dispatch(zend_fcall_info_cache *handler)
 			fpm_worker_start_acceptor();
 		}
 
-		fpm_worker_slot *slot = fpm_worker_slot_in(FPM_WORKER_CONNECTION_READY);
+		/* connections the last run of the script kept */
+		for (int i = 0; i < fpm_worker_async.size; i++) {
+			fpm_worker_slot *kept = &fpm_worker_async.slots[i];
+
+			if (kept->connection == FPM_WORKER_CONNECTION_READING && !kept->reader_running
+					&& !fpm_worker_spawn_reader(kept)) {
+				fcgi_close(kept->request, 1, 0);
+				fpm_worker_release_slot(kept);
+			}
+		}
+
+		/* The script is to be restarted while the child stays: what is read waits
+		 * for the next run, which starts from a clean application. */
+		bool carry_over = fpm_worker.restart && !fpm_worker_leaving();
+		fpm_worker_slot *slot = carry_over ? NULL : fpm_worker_slot_in(FPM_WORKER_CONNECTION_READY);
 
 		if (slot == NULL) {
-			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0 && fpm_worker_connections_pending() == 0) {
+			bool settled = carry_over ? !fpm_worker_reading_taken() : fpm_worker_connections_pending() == 0;
+
+			if (fpm_worker_draining() && fpm_worker_async.in_flight == 0 && settled) {
 				if (fpm_worker_requests_exhausted()) {
 					fpm_worker_stop();
 				}
@@ -1143,15 +1207,12 @@ static void fpm_worker_side_by_side_init(int concurrency)
 }
 
 /* A request whose state died with the script gets an error, as a classic
- * request does on a fatal error; one read but not started gets 503. Output it
- * already wrote cannot be taken back: then the response only ends. */
-static void fpm_worker_answer_abandoned(fcgi_request *request, bool started)
+ * request does on a fatal error. Output it already wrote cannot be taken back:
+ * then the response only ends. */
+static void fpm_worker_answer_abandoned(fcgi_request *request)
 {
-	static const char failed[] = "Status: 500 Internal Server Error\r\n"
+	static const char response[] = "Status: 500 Internal Server Error\r\n"
 		"Content-type: text/html; charset=UTF-8\r\n\r\n";
-	static const char unserved[] = "Status: 503 Service Unavailable\r\n"
-		"Content-type: text/html; charset=UTF-8\r\n\r\n";
-	const char *response = started ? failed : unserved;
 
 	/* A coroutine that died while it wrote left part of a record on the wire,
 	 * and the reactor may be gone with the script: no waiting for the client. */
@@ -1162,7 +1223,7 @@ static void fpm_worker_answer_abandoned(fcgi_request *request, bool started)
 
 	fcgi_request_set_async(request, false);
 	if (!fcgi_request_wrote(request)) {
-		fcgi_write(request, FCGI_STDOUT, response, strlen(response));
+		fcgi_write(request, FCGI_STDOUT, response, sizeof(response) - 1);
 	}
 	fcgi_finish_request(request, 1);
 	fcgi_request_set_async(request, true);
@@ -1184,14 +1245,14 @@ static void fpm_worker_side_by_side_abandon(void)
 	for (int i = 0; i < fpm_worker_async.size; i++) {
 		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
 
-		/* the coroutines of the connections ended with the script */
-		if (slot->connection == FPM_WORKER_CONNECTION_READING) {
-			fcgi_close(slot->request, 1, 0);
-		} else if (slot->connection == FPM_WORKER_CONNECTION_READY) {
-			fpm_worker_answer_abandoned(slot->request, false);
+		/* The coroutines of the connections end with the script. A request that
+		 * waits, or that has not arrived, is served by the next run; one half read
+		 * cannot be resumed. */
+		slot->reader_running = false;
+		if (slot->connection == FPM_WORKER_CONNECTION_READING && slot->taken) {
+			slot->close_after_script = true;
 		}
 		if (slot->scope == NULL) {
-			fpm_worker_release_slot(slot);
 			continue;
 		}
 
@@ -1202,7 +1263,7 @@ static void fpm_worker_side_by_side_abandon(void)
 		} else {
 			zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, it is answered with an error",
 				(int) getpid());
-			fpm_worker_answer_abandoned(slot->request, true);
+			fpm_worker_answer_abandoned(slot->request);
 		}
 		if (slot->request_body_fd >= 0) {
 			close(slot->request_body_fd);
@@ -1217,6 +1278,26 @@ static void fpm_worker_side_by_side_abandon(void)
 	}
 
 	fpm_worker_async.in_flight = 0;
+	fpm_worker_report_idle();
+}
+
+/* The reactor the script ran is gone: no wait watches the connections any more. */
+static void fpm_worker_side_by_side_after_script(void)
+{
+	if (!fpm_worker_side_by_side()) {
+		return;
+	}
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot->close_after_script) {
+			slot->close_after_script = false;
+			fcgi_close(slot->request, 1, 0);
+			fpm_worker_release_slot(slot);
+		}
+	}
+
 	fpm_worker_report_idle();
 }
 
@@ -1429,6 +1510,9 @@ static void fpm_worker_end_script_request(void)
 	fpm_worker_side_by_side_abandon();
 #endif
 	php_request_shutdown((void *) 0);
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
+	fpm_worker_side_by_side_after_script();
+#endif
 
 	if (interrupted) {
 		fpm_stdio_flush_child();

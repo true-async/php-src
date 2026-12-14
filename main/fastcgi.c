@@ -14,6 +14,7 @@
 
 #include "php.h"
 #include "php_network.h"
+#include "zend_hrtime.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -236,6 +237,8 @@ struct _fcgi_request {
 	bool           idle_accepting;
 	/* fcgi_accept_connection(): the request is read later, by fcgi_read_next_request() */
 	bool           accept_only;
+	/* zend_hrtime() after which a read gives up; 0: none */
+	zend_hrtime_t  read_deadline;
 
 	int            has_env;
 	fcgi_hash      env;
@@ -937,7 +940,21 @@ static bool fcgi_wait_for(const fcgi_request *req, int events)
 {
 	while (1) {
 		/* -1 is a plain poll(), never the reactor */
-		int ret = php_pollfd_for_ms(req->fd, events, fcgi_waits_in_reactor(req) ? FCGI_IDLE_INTERVAL : -1);
+		int timeout = fcgi_waits_in_reactor(req) ? FCGI_IDLE_INTERVAL : -1;
+
+		if (req->read_deadline && events == POLLIN) {
+			zend_hrtime_t now = zend_hrtime();
+
+			if (now >= req->read_deadline) {
+				return false;
+			}
+			int left = (int) ((req->read_deadline - now) / 1000000) + 1;
+			if (timeout < 0 || left < timeout) {
+				timeout = left;
+			}
+		}
+
+		int ret = php_pollfd_for_ms(req->fd, events, timeout);
 
 		if (ret > 0) {
 			return true;
@@ -1524,29 +1541,53 @@ int fcgi_accept_connection(fcgi_request *req)
 
 bool fcgi_wait_next_request(fcgi_request *req)
 {
-	int ret;
+	zend_hrtime_t deadline = zend_hrtime() + (zend_hrtime_t) FCGI_FIRST_RECORD_TIMEOUT * 1000000;
 
-	do {
-		errno = 0;
-		ret = php_pollfd_for_ms(req->fd, POLLIN, FCGI_FIRST_RECORD_TIMEOUT);
-	} while (ret < 0 && errno == EINTR && !EG(exception));
+	while (1) {
+		zend_hrtime_t now = zend_hrtime();
 
-	if (ret > 0 && (ret & POLLIN)) {
-		return true;
+		if (now >= deadline) {
+			break;
+		}
+
+		int left = (int) ((deadline - now) / 1000000) + 1;
+		int ret = php_pollfd_for_ms(req->fd, POLLIN, left < FCGI_IDLE_INTERVAL ? left : FCGI_IDLE_INTERVAL);
+
+		if (ret > 0) {
+			if (ret & POLLIN) {
+				return true;
+			}
+			break;
+		}
+		if (ret < 0 && (errno != EINTR || EG(exception))) {
+			/* a cancelled wait leaves the connection to whoever cancelled it */
+			if (EG(exception)) {
+				return false;
+			}
+			break;
+		}
+		if (ret == 0 && req->idle && !req->idle()) {
+			/* what arrived meanwhile is still read */
+			if (php_pollfd_for_ms(req->fd, POLLIN, 0) > 0) {
+				return true;
+			}
+			break;
+		}
 	}
 
-	/* a cancelled wait leaves the connection to whoever cancelled it */
-	if (!EG(exception)) {
-		fcgi_close(req, 1, 0);
-	}
-
+	fcgi_close(req, 1, 0);
 	return false;
 }
 
 int fcgi_read_next_request(fcgi_request *req)
 {
 	req->hook.on_read();
-	if (fcgi_read_request(req) == 1) {
+	/* a client that sent the first record has as long again for the rest */
+	req->read_deadline = zend_hrtime() + (zend_hrtime_t) FCGI_FIRST_RECORD_TIMEOUT * 1000000;
+	int read = fcgi_read_request(req);
+	req->read_deadline = 0;
+
+	if (read == 1) {
 		return req->fd;
 	}
 
