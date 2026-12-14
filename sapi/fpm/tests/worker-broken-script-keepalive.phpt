@@ -31,6 +31,9 @@ $a = $connect();
 fwrite($a, worker_async_raw_request($script, 'id=a', keep: true));
 $first = worker_async_raw_response($a);
 echo 'first client: ', $first !== null && str_contains($first, 'Status: 500') ? 'ok' : 'FAILED', "\n";
+// the server closes the connection; a web server closes its side then, as nginx does
+echo 'first connection closed: ', worker_async_raw_is_closed($a, 1) ? 'ok' : 'FAILED', "\n";
+fclose($a);
 
 $b = $connect();
 $start = hrtime(true);
@@ -40,7 +43,6 @@ $ms = (hrtime(true) - $start) / 1e6;
 echo 'other client answered: ', $second !== null && str_contains($second, 'Status: 500') && $ms < 2000
     ? 'ok' : "FAILED after {$ms} ms", "\n";
 
-fclose($a);
 fclose($b);
 $tester->terminate();
 $tester->close();
@@ -49,6 +51,7 @@ $tester->close();
 Done
 --EXPECT--
 first client: ok
+first connection closed: ok
 other client answered: ok
 Done
 --CLEAN--
