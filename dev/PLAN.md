@@ -73,9 +73,13 @@ Goal: an async child behaves under the process manager like a classic one.
 Done when: a reload with 10 requests in flight drops none of them.
 Tests: interleaved
 
-- [ ] S3.1 `pm.max_requests`, reload and `SIGQUIT` with requests in flight
-      done: a reload with 10 requests in flight answers all 10
+- [x] S3.1 (25359e2493e, 88e769357e8) `pm.max_requests`, reload and `SIGQUIT` with requests in flight
+      done: a reload with 10 requests in flight answers all 10, and a request that
+      comes during the reload is answered by the new child
       tier: T2 · role: Critic
+      known: a request's slot is held until its client closes the connection, as a
+      classic child is held; a script busy outside php_worker_handle_request()
+      notices SIGQUIT only when it calls it again (S3.1 critic)
 - [ ] S3.2 `request_terminate_timeout` cancels the request's Scope
       done: a request past the limit gets 500, the others in flight finish with 200
       tier: T2 · role: Critic
