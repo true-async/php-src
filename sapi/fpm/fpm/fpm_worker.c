@@ -1343,7 +1343,11 @@ static void fpm_worker_side_by_side_abandon(void)
 		if (slot->request_body_fd >= 0) {
 			close(slot->request_body_fd);
 		}
-		/* the context points into the freed request: it is not destroyed, but replaced */
+		/* the request never runs again: what it set aside goes with the script */
+		if (php_request_context_is_suspended(slot->context)) {
+			php_request_context_discard(slot->context);
+		}
+		php_request_context_destroy(slot->context);
 		slot->context = php_request_context_create();
 		memset(&slot->handler, 0, sizeof(slot->handler));
 		slot->scope = NULL;

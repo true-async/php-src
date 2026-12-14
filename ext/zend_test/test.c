@@ -2863,6 +2863,7 @@ static void zend_test_probe_idle_leave(void)
 static void zend_test_probe_begin(void)
 {
 	php_worker_request_begin();
+	php_worker_request_ready();
 }
 
 static void zend_test_probe_end(bool others_running)

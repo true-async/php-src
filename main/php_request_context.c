@@ -245,6 +245,21 @@ PHPAPI void php_request_context_resume(php_request_context *ctx)
 	ctx->suspended = false;
 }
 
+PHPAPI void php_request_context_discard(php_request_context *ctx)
+{
+	ZEND_ASSERT(ctx->suspended);
+	ZEND_ASSERT(ctx->entries == php_request_entry_count);
+
+	for (unsigned int i = php_request_entry_count; i-- > 0;) {
+		const php_request_entry *entry = &php_request_entries[i];
+
+		if (entry->ops->discard) {
+			entry->ops->discard(ctx->state + entry->offset);
+		}
+	}
+	ctx->suspended = false;
+}
+
 PHPAPI void php_request_state_mark_baseline(bool others_running)
 {
 	for (unsigned int i = 0; i < php_request_entry_count; i++) {
@@ -422,11 +437,13 @@ void php_request_shutdown_functions_merge(void)
  *                        applied, those settings cannot change after headers
  *  4. core.handlers      error and exception handlers
  *  5. core.shutdown_functions
- *  6. core.superglobals  $_GET, $_POST, $_COOKIE, $_SERVER, $_FILES, $_REQUEST,
+ *  6. core.globals       the table of global variables: the superglobals of the
+ *                        request are put into the request's own table
+ *  7. core.superglobals  $_GET, $_POST, $_COOKIE, $_SERVER, $_FILES, $_REQUEST,
  *                        $_SESSION and PG(http_globals)
- *  7. core.request       connection status and the exit status
- *  8. core.last_error    error_get_last()
- *  9. the shared core entries, listed so that "forgotten" and "chosen" can be
+ *  8. core.request       connection status and the exit status
+ *  9. core.last_error    error_get_last()
+ * 10. the shared core entries, listed so that "forgotten" and "chosen" can be
  *     told apart
  *
  * Extensions come after: they find the core in the state of the request.
@@ -678,7 +695,7 @@ static void php_request_shutdown_resume(const void *state)
 	}
 }
 
-/* 6. superglobals ------------------------------------------------------------------------ */
+/* 7. superglobals ------------------------------------------------------------------------ */
 
 /* $_ENV is shared: applications fill it while booting */
 static const char *const php_request_superglobals[] = {"_GET", "_POST", "_COOKIE", "_SERVER", "_FILES", "_REQUEST", "_SESSION"};
@@ -731,7 +748,175 @@ static void php_request_superglobals_resume(const void *state)
 	}
 }
 
-/* 7. connection status and exit status ------------------------------------------------------- */
+/* 6. global variables ----------------------------------------------------------------------
+ *
+ * A request that is ready gets its own table of global variables: a copy of the
+ * worker script's, so it reads what the script set up while booting, and what it
+ * writes through $GLOBALS or `global` reaches neither the script nor another
+ * request. EG(symbol_table) is embedded in the executor globals and its address is
+ * kept by the script's top-level frame, so the tables are moved in and out of it
+ * by value. */
+
+/* The worker script's own table while a request that has a table of its own runs;
+ * NULL while EG(symbol_table) is the script's. Per thread. */
+ZEND_TLS HashTable *php_request_script_globals = NULL;
+
+typedef struct {
+	/* the request's own table, NULL if the request had none yet */
+	HashTable *globals;
+} php_request_globals_state;
+
+static HashTable *php_request_globals_take(void)
+{
+	HashTable *table = emalloc(sizeof(HashTable));
+
+	memcpy(table, &EG(symbol_table), sizeof(HashTable));
+	return table;
+}
+
+static void php_request_globals_put(HashTable *table)
+{
+	memcpy(&EG(symbol_table), table, sizeof(HashTable));
+	efree(table);
+}
+
+static void php_request_globals_init_empty(uint32_t size)
+{
+	zend_hash_init(&EG(symbol_table), size, NULL, ZVAL_PTR_DTOR, 0);
+	zend_hash_real_init_mixed(&EG(symbol_table));
+}
+
+static void php_request_globals_ready(void)
+{
+	if (php_request_script_globals != NULL) {
+		return;
+	}
+
+	HashTable *script = php_request_globals_take();
+	zend_string *key;
+	zend_ulong index;
+	zval *value;
+
+	php_request_globals_init_empty(zend_hash_num_elements(script));
+	/* the variables of the script's top-level code are its CVs (IS_INDIRECT), and a
+	 * reference would let a write through it reach the script: the copy holds
+	 * values. Objects stay shared, as everything the script holds is. */
+	ZEND_HASH_FOREACH_KEY_VAL(script, index, key, value) {
+		if (Z_TYPE_P(value) == IS_INDIRECT) {
+			value = Z_INDIRECT_P(value);
+			if (Z_TYPE_P(value) == IS_UNDEF) {
+				continue;
+			}
+		}
+
+		ZVAL_DEREF(value);
+		Z_TRY_ADDREF_P(value);
+		if (key) {
+			zend_hash_add_new(&EG(symbol_table), key, value);
+		} else {
+			zend_hash_index_add_new(&EG(symbol_table), index, value);
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	/* The superglobals imported for the request are the request's. The script keeps
+	 * their names: php_worker_import_superglobals() builds a superglobal that is
+	 * compiled on first use ($_REQUEST) only when its name is in the table. */
+	for (size_t i = 0; i < PHP_REQUEST_SUPERGLOBALS; i++) {
+		zval *superglobal = zend_hash_str_find(script, php_request_superglobals[i],
+			strlen(php_request_superglobals[i]));
+
+		if (superglobal) {
+			zval_ptr_dtor(superglobal);
+			ZVAL_EMPTY_ARRAY(superglobal);
+		}
+	}
+
+	php_request_script_globals = script;
+}
+
+static void php_request_globals_suspend(void *state)
+{
+	php_request_globals_state *saved = state;
+
+	saved->globals = NULL;
+	if (php_request_script_globals != NULL) {
+		saved->globals = php_request_globals_take();
+		php_request_globals_put(php_request_script_globals);
+		php_request_script_globals = NULL;
+	}
+}
+
+static void php_request_globals_resume(const void *state)
+{
+	const php_request_globals_state *saved = state;
+
+	if (saved->globals != NULL) {
+		php_request_script_globals = php_request_globals_take();
+		php_request_globals_put(saved->globals);
+	}
+}
+
+static void php_request_globals_destroy(HashTable *table)
+{
+	/* after a fatal error no destructor runs: the engine shutdown frees the memory */
+	if (!CG(unclean_shutdown)) {
+		zend_hash_graceful_reverse_destroy(table);
+	}
+
+	efree(table);
+}
+
+/* The destructors of the request's variables run while its own table is
+ * EG(symbol_table): what they write is the request's too, and goes with it. A
+ * destructor may give way to another request; the table stays the request's until
+ * the script's comes back. */
+static void php_request_globals_reset(php_request_reset_phase phase, bool others_running)
+{
+	(void) others_running;
+
+	if (phase != PHP_REQUEST_RESET_END || php_request_script_globals == NULL) {
+		return;
+	}
+
+	/* a destructor that writes a global again, round after round, is cut off */
+	for (int round = 0; round < 8 && zend_hash_num_elements(&EG(symbol_table)) > 0; round++) {
+		HashTable *ending = php_request_globals_take();
+
+		php_request_globals_init_empty(8);
+		php_request_globals_destroy(ending);
+	}
+
+	HashTable *left = php_request_globals_take();
+
+	php_request_globals_put(php_request_script_globals);
+	php_request_script_globals = NULL;
+	php_request_globals_destroy(left);
+}
+
+static void php_request_globals_discard(void *state)
+{
+	php_request_globals_state *saved = state;
+
+	if (saved->globals != NULL) {
+		php_request_globals_destroy(saved->globals);
+		saved->globals = NULL;
+	}
+}
+
+PHPAPI void php_request_state_abandon(void)
+{
+	if (php_request_script_globals == NULL) {
+		return;
+	}
+
+	HashTable *request = php_request_globals_take();
+
+	php_request_globals_put(php_request_script_globals);
+	php_request_script_globals = NULL;
+	php_request_globals_destroy(request);
+}
+
+/* 8. connection status and exit status ------------------------------------------------------- */
 
 typedef struct {
 	int connection_status;
@@ -760,7 +945,7 @@ static void php_request_fields_resume(const void *state)
 	EG(exit_status) = saved->exit_status;
 }
 
-/* 8. error_get_last() ----------------------------------------------------------------------- */
+/* 9. error_get_last() ----------------------------------------------------------------------- */
 
 typedef struct {
 	zend_string *message;
@@ -836,6 +1021,18 @@ static const php_request_state_ops php_request_core_ops[] = {
 		.size = sizeof(php_request_shutdown_state),
 		.suspend = php_request_shutdown_suspend,
 		.resume = php_request_shutdown_resume,
+	},
+	{
+		.name = "core.globals",
+		/* scope: global variables are shared by every flow of the request */
+		.scope = PHP_REQUEST_STATE_SCOPE_REQUEST,
+		.description = "global variables: $GLOBALS and `global`, a copy of the worker script's per request",
+		.size = sizeof(php_request_globals_state),
+		.suspend = php_request_globals_suspend,
+		.resume = php_request_globals_resume,
+		.reset = php_request_globals_reset,
+		.ready = php_request_globals_ready,
+		.discard = php_request_globals_discard,
 	},
 	{
 		.name = "core.superglobals",

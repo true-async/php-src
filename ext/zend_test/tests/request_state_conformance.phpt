@@ -33,6 +33,7 @@ $kinds = [
     'core.ini' => 'isolated',
     'core.handlers' => 'isolated',
     'core.shutdown_functions' => 'isolated',
+    'core.globals' => 'isolated',
     'core.superglobals' => 'isolated',
     'core.request' => 'isolated',
     'core.last_error' => 'isolated',
@@ -151,6 +152,15 @@ $cases['core.shutdown_functions'] = [
     [null, null, ['second']],
     /* the second request's functions ran when it ended, the first one's when it did */
     function () use (&$log) { return $log === ['second', 'first']; },
+];
+
+$cases['core.globals'] = [
+    function () { $GLOBALS['probe_global'] = 'a'; return $GLOBALS['probe_global']; },
+    fn() => $GLOBALS['probe_global'] ?? null,
+    fn() => $GLOBALS['probe_global'] ?? null,
+    ['a', null, 'a'],
+    /* the script that served them does not see it either */
+    fn() => !isset($GLOBALS['probe_global']),
 ];
 
 $cases['core.superglobals'] = [
@@ -396,9 +406,9 @@ foreach (array_keys($elsewhere) as $name) {
 }
 
 /* the registry is in the order the code relies on: the core first, in the order of its dependencies */
-$core = array_slice($names, 0, 11);
+$core = array_slice($names, 0, 12);
 if ($core !== ['core.sapi', 'core.output', 'core.ini', 'core.handlers', 'core.shutdown_functions',
-        'core.superglobals', 'core.request', 'core.last_error', 'core.env', 'core.statics', 'core.persistent']) {
+        'core.globals', 'core.superglobals', 'core.request', 'core.last_error', 'core.env', 'core.statics', 'core.persistent']) {
     $problems[] = 'the core entries are not first, or not in their declared order: ' . implode(', ', $core);
 }
 

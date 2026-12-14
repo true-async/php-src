@@ -233,6 +233,8 @@ PHPAPI void php_worker_request_cleanup(void)
 
 PHPAPI void php_worker_request_abort(void)
 {
+	php_request_state_abandon();
+
 	/* The record lives in this engine request's memory, which its shutdown
 	 * frees: the next script would free it again. Put it back now. */
 	if (php_worker_baseline_pending) {

@@ -102,6 +102,10 @@ typedef struct _php_request_state_ops {
 	 * state is current: start what the request asks for by configuration, such as
 	 * session.auto_start. Optional */
 	void (*ready)(void);
+	/* releases what a suspended request holds when it will never be resumed: the
+	 * worker script died under it. Optional; an entry without it leaves its state
+	 * to the end of the engine request */
+	void (*discard)(void *state);
 	/* PHP_REQUEST_STATE_* */
 	unsigned int flags;
 	/* who would own the state in a request made of several contexts; required
@@ -125,8 +129,11 @@ PHPAPI const php_request_state_ops *php_request_state_get(unsigned int index);
 
 /* After every extension has registered its state (i.e. after startup). */
 PHPAPI php_request_context *php_request_context_create(void);
-/* A suspended context must be resumed (or its request ended) first. */
+/* A suspended context must be resumed (or its request ended), or discarded, first. */
 PHPAPI void php_request_context_destroy(php_request_context *ctx);
+/* The suspended request will never run again: each entry releases what it set
+ * aside for it (discard). The context is no longer suspended. */
+PHPAPI void php_request_context_discard(php_request_context *ctx);
 
 /* The running request moves into ctx and the process is left as if no request
  * had started: every entry that is not shared holds the state of a request
@@ -167,6 +174,10 @@ PHPAPI void php_request_state_reset(bool others_running);
 /* The request about to be handled has been read: entries start what it asks
  * for, in registration order. Requests the SAPI answers itself skip it. */
 PHPAPI void php_request_state_ready(void);
+/* The worker script dies under the running request: what was set aside for that
+ * request alone goes, and the script's own state comes back (the global
+ * variables). Before the engine request shuts down. */
+PHPAPI void php_request_state_abandon(void);
 /* Set while a request's own ini values are put back: they were valid when it
  * set them, so settings that ini_set() refuses (session.save_handler=user) are
  * accepted */
