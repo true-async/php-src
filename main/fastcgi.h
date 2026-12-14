@@ -106,6 +106,9 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void));
  * scheduler, waits for the client suspend only the coroutine that waits, and
  * coroutines of the request take turns on its connection. */
 void fcgi_request_set_async(fcgi_request *req, bool async);
+/* Something of the response has been written, sent or buffered, since the
+ * connection was accepted. */
+bool fcgi_request_wrote(const fcgi_request *req);
 /* The socket the request accepts its connections from. */
 int fcgi_request_get_listen_socket(fcgi_request *req);
 /* Waits up to "timeout" milliseconds for the next request to arrive */

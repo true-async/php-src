@@ -33,6 +33,7 @@ BEGIN_EXTERN_C()
  *   php_worker_request_begin();              before the request's configuration is applied
  *   ... sapi_activate(), output, timeouts (the SAPI's own: it reads its protocol)
  *   php_worker_import_superglobals();        $_GET, $_POST, $_COOKIE, $_FILES, $_SERVER
+ *   php_worker_request_ready();              only for a request the handler gets
  *   ... run the handler; an exception it leaves is php_worker_take_exception()
  *   php_worker_request_complete();           optional, earlier: shutdown functions and output
  *   php_worker_request_end(others_running);  shutdown functions, output, module resets, request data
@@ -62,6 +63,10 @@ PHPAPI void php_worker_request_begin(void);
 /* $_GET, $_POST, $_COOKIE, $_FILES and $_SERVER are rebuilt from the request
  * in SG(request_info). $_ENV is left alone: applications fill it while booting. */
 PHPAPI void php_worker_import_superglobals(void);
+
+/* The request the handler gets has been read: modules start what the
+ * configuration asks for on each request, such as session.auto_start. */
+PHPAPI void php_worker_request_ready(void);
 
 /* Drops the request data ($_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST, $_SERVER, $_SESSION),
  * so the destructors of objects held by it run now (php_worker_request_end() does it

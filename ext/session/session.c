@@ -3217,11 +3217,6 @@ static void php_session_request(php_request_reset_phase phase, bool others_runni
 			php_session_boot_default_mod = PS(default_mod);
 		}
 
-		/* this is the end of a request with others still running: the cookie
-		 * bound now is that request's, not the next one's */
-		if (PS(auto_start) && !others_running) {
-			php_session_start();
-		}
 		return;
 	}
 
@@ -3247,6 +3242,14 @@ static void php_session_request(php_request_reset_phase phase, bool others_runni
 	PS(default_mod) = php_session_boot_default_mod;
 }
 
+/* See php_request_state_ready(): the request's cookie is known by now. */
+static void php_session_request_ready(void)
+{
+	if (PS(auto_start) && PS(session_status) == php_session_none) {
+		php_session_start();
+	}
+}
+
 static const php_request_state_ops php_session_state_ops = {
 	.name = "session",
 	/* scope: one session per request: its id, data and handlers */
@@ -3256,6 +3259,7 @@ static const php_request_state_ops php_session_state_ops = {
 	.suspend = php_session_state_suspend,
 	.resume = php_session_state_resume,
 	.reset = php_session_request,
+	.ready = php_session_request_ready,
 };
 
 static PHP_MINIT_FUNCTION(session)

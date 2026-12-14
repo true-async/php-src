@@ -213,6 +213,8 @@ struct _fcgi_request {
 	sa_t           peer;
 	/* a write to the client failed or timed out: it is not tried again */
 	int            write_failed;
+	/* the response has begun: something was written to FCGI_STDOUT */
+	bool           wrote;
 	int            in_len;
 	int            in_pad;
 
@@ -1149,6 +1151,7 @@ static int fcgi_read_request(fcgi_request *req)
 	req->keep = 0;
 	req->ended = 0;
 	req->write_failed = 0;
+	req->wrote = false;
 	req->in_len = 0;
 	req->out_hdr = NULL;
 	req->out_pos = req->out_buf;
@@ -1500,6 +1503,11 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
 #endif
 }
 
+bool fcgi_request_wrote(const fcgi_request *req)
+{
+	return req->wrote;
+}
+
 int fcgi_request_get_listen_socket(fcgi_request *req)
 {
 	return req->listen_socket;
@@ -1751,6 +1759,9 @@ int fcgi_write(fcgi_request *req, fcgi_request_type type, const char *str, int l
 	if (!fcgi_io_enter(req)) {
 		req->keep = 0;
 		return -1;
+	}
+	if (type == FCGI_STDOUT) {
+		req->wrote = true;
 	}
 	ret = fcgi_write_out(req, type, str, len);
 	fcgi_io_leave(req);

@@ -98,6 +98,10 @@ typedef struct _php_request_state_ops {
 	 * phase says which; others_running is true when other requests of the
 	 * process are still in flight (do not touch what they share). Optional */
 	void (*reset)(php_request_reset_phase phase, bool others_running);
+	/* the request the worker hands to the application has been read and its own
+	 * state is current: start what the request asks for by configuration, such as
+	 * session.auto_start. Optional */
+	void (*ready)(void);
 	/* PHP_REQUEST_STATE_* */
 	unsigned int flags;
 	/* who would own the state in a request made of several contexts; required
@@ -160,6 +164,9 @@ PHPAPI void php_request_state_mark_baseline(bool others_running);
 /* The running request ends: its changes are dropped. Entries run in the
  * reverse order, as a request shutdown does. */
 PHPAPI void php_request_state_reset(bool others_running);
+/* The request about to be handled has been read: entries start what it asks
+ * for, in registration order. Requests the SAPI answers itself skip it. */
+PHPAPI void php_request_state_ready(void);
 /* Set while a request's own ini values are put back: they were valid when it
  * set them, so settings that ini_set() refuses (session.save_handler=user) are
  * accepted */

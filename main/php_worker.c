@@ -163,6 +163,11 @@ PHPAPI void php_worker_request_begin(void)
 	php_request_shutdown_functions_isolate();
 }
 
+PHPAPI void php_worker_request_ready(void)
+{
+	php_request_state_ready();
+}
+
 PHPAPI void php_worker_request_run_shutdown_functions(void)
 {
 	if (php_request_shutdown_functions_isolated()) {

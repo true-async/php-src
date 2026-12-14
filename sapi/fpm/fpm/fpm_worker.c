@@ -362,6 +362,7 @@ static bool fpm_worker_accept(bool (*idle)(void))
 		}
 
 		if (read && !fpm_status_handle_request()) {
+			php_worker_request_ready();
 			accepted = true;
 			break;
 		}
@@ -830,6 +831,7 @@ static void fpm_worker_serve(void)
 	if (read && slot->terminate != FPM_WORKER_TERMINATE_CANCELLED && !fpm_status_handle_request()) {
 		PG(ignore_user_abort) = 1;
 		EG(exit_status) = 0;
+		php_worker_request_ready();
 		fpm_worker_call_handler(slot);
 	}
 
@@ -987,9 +989,26 @@ static void fpm_worker_side_by_side_init(int concurrency)
 	zend_async_request_switch_handler = fpm_worker_request_switch;
 }
 
+/* A request whose state died with the script gets an error, as a classic
+ * request does on a fatal error. Output it already wrote cannot be taken back:
+ * then the response only ends. */
+static void fpm_worker_answer_abandoned(fcgi_request *request)
+{
+	static const char response[] = "Status: 500 Internal Server Error\r\n"
+		"Content-type: text/html; charset=UTF-8\r\n\r\n";
+
+	/* the reactor may be gone with the script: what is left is written at once */
+	fcgi_request_set_async(request, false);
+	if (!fcgi_request_wrote(request)) {
+		fcgi_write(request, FCGI_STDOUT, response, sizeof(response) - 1);
+	}
+	fcgi_finish_request(request, 1);
+	fcgi_request_set_async(request, true);
+}
+
 /* The engine request of the worker script ends. A request still in a slot
  * (the script died under it) is dropped: its state was freed with the engine
- * request. */
+ * request. The one the engine still holds is answered by the request shutdown. */
 static void fpm_worker_side_by_side_abandon(void)
 {
 	if (!fpm_worker_side_by_side()) {
@@ -1005,10 +1024,15 @@ static void fpm_worker_side_by_side_abandon(void)
 			continue;
 		}
 
-		zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, its connection is closed",
-			(int) getpid());
 		fpm_worker_stop_terminate_timer(slot);
-		fcgi_close(slot->request, 1, 0);
+		if (fpm_worker.in_request && slot->request == fpm_worker.request) {
+			/* fpm_worker_end_script_request() already closed its body */
+			slot->request_body_fd = -1;
+		} else {
+			zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, it is answered with an error",
+				(int) getpid());
+			fpm_worker_answer_abandoned(slot->request);
+		}
 		if (slot->request_body_fd >= 0) {
 			close(slot->request_body_fd);
 		}
@@ -1208,7 +1232,13 @@ static void fpm_worker_end_script_request(void)
 	if (interrupted) {
 		fpm_worker_count_request();
 		fpm_main_close_request_body();
-		if (EG(exit_status) == 255) {
+		/* With requests side by side the one the engine holds now may be another
+		 * than the one that failed, with an exit status of its own: the bailout
+		 * cut it short all the same. */
+		if (EG(exit_status) == 255 || CG(unclean_shutdown)) {
+			if (!SG(headers_sent)) {
+				SG(sapi_headers).http_response_code = 500;
+			}
 			fpm_main_apply_error_header();
 		}
 		fpm_request_end();
@@ -1297,6 +1327,8 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests,
 		fpm_worker.ready = false;
 		fpm_worker.restart = false;
 		fpm_worker.stop_reported = false;
+		/* a fatal error unwinds php_worker_handle_request() past its own reset */
+		fpm_worker.accepting = false;
 
 		if (!fpm_worker_start_script_request()) {
 			zlog(ZLOG_ERROR, "child %d: could not start the request that runs the worker script", (int) getpid());

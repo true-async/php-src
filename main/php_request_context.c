@@ -269,6 +269,17 @@ PHPAPI void php_request_state_reset(bool others_running)
 	}
 }
 
+PHPAPI void php_request_state_ready(void)
+{
+	for (unsigned int i = 0; i < php_request_entry_count; i++) {
+		const php_request_state_ops *ops = php_request_entries[i].ops;
+
+		if (ops->ready) {
+			ops->ready();
+		}
+	}
+}
+
 /* Per request bookkeeping ------------------------------------------------------ */
 
 /* What the running request has been given by its SAPI and has to be put back:
