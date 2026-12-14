@@ -1,2 +1,13 @@
 mode,endpoint,db,rps,p50_ms,p99_ms,errors,non2xx,fpm_rss_mb
 classic,sleep,mysql,1435.23,44.29,48.06,0,0,106
+classic,sleep,pgsql,1391.33,45.75,49.91,0,0,159
+classic,pk,mysql,6033.87,10.44,14.70,0,0,159
+classic,pk,pgsql,4445.53,14.32,19.05,0,0,160
+w1,sleep,mysql,1470.41,43.35,45.58,0,0,115
+w1,sleep,pgsql,1414.93,45.02,48.12,0,0,167
+w1,pk,mysql,6762.90,9.38,13.13,0,0,167
+w1,pk,pgsql,5801.99,11.05,16.29,0,0,167
+w32,sleep,mysql,11105.19,5.59,8.01,0,0,44
+w32,sleep,pgsql,8975.07,6.78,89.08,0,0,61
+w32,pk,mysql,10630.60,5.53,39.98,0,0,62
+w32,pk,pgsql,6048.62,10.32,19.11,0,0,60

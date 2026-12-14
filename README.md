@@ -122,6 +122,124 @@ root they need `TEST_FPM_RUN_AS_ROOT=1`. `TEST_FPM_WORKER_CONCURRENCY` runs the
 worker mode tests with requests side by side; the tests named
 `worker-async-*` always do.
 
+## Benchmark: classic FPM and the worker mode with MySQL and PostgreSQL
+
+Measured on 2026-12-14 on one machine with 4 cores and 15 GB of memory (Ubuntu
+24.04): nginx 1.24, MySQL 8.0, PostgreSQL 16, `wrk` and FPM all ran on it, so the
+numbers compare the modes with each other and are not absolute. A release build
+of this branch (opcache on), one run of 30 s per cell with 64 connections from
+`wrk` through nginx, after a warm-up of 5 s. Each cell was run once: there is no
+estimate of the spread between runs.
+
+Three modes, the same application (`docs/worker-benchmark/app.php`):
+
+- **classic FPM**, `pm = static`, 8 children: at most 8 requests at once;
+- **worker, concurrency 1**, 8 children: the script boots once per child, requests
+  one at a time;
+- **worker, concurrency 32**, 2 children: up to 64 requests at once, nginx keeps
+  its connections to FPM open (`fastcgi_keep_conn`).
+
+Endpoints: no database; one query that takes 5 ms on the server (`SLEEP(0.005)`,
+`pg_sleep(0.005)`), standing for a slow query; five selects by primary key. Two
+series: a database connection opened for every request, and connections that
+outlive the request (`PDO::ATTR_PERSISTENT` in classic FPM, one PDO with
+`PDO::ATTR_POOL_ENABLED` per worker child, up to 32 connections).
+
+### Connections reused
+
+![Throughput with connections reused](docs/worker-benchmark/rps-reuse.svg)
+
+![Latency p99 with connections reused](docs/worker-benchmark/p99-reuse.svg)
+
+### A connection per request
+
+![Throughput with a connection per request](docs/worker-benchmark/rps-new.svg)
+
+![Latency p99 with a connection per request](docs/worker-benchmark/p99-new.svg)
+
+![Memory of the FPM processes](docs/worker-benchmark/memory.svg)
+
+### What the numbers say
+
+- **Where requests wait on the database, requests side by side win most.** With a
+  query of 5 ms and pooled connections, 2 children with concurrency 32 serve
+  11,105 requests/s on MySQL and 8,975 on PostgreSQL, against 1,435 and 1,391 for
+  classic FPM with 8 children: 7.7 and 6.5 times as many. Classic FPM is capped by
+  its children: 8 requests at once, each about 5 ms.
+- **Fast queries gain less:** five key selects give 10,631 requests/s on MySQL
+  against 6,034 (1.8 times) and 6,049 on PostgreSQL against 4,446 (1.4 times).
+- **Without a database** the worker mode gains from not booting the script:
+  36,345 requests/s one at a time and 46,746 side by side, against 34,113.
+- **Memory:** 2 worker children took 40-64 MB, 8 classic children 98-160 MB.
+- **The pool matters.** With a connection per request, MySQL with a slow query
+  still gains 3.5 times (4,773 against 1,352 requests/s), but the selects by key
+  are bound by the cost of connecting and all modes are even (about 4,150).
+- **PostgreSQL with a connection per request is slower side by side** (208 against
+  347 requests/s): `pdo_pgsql` connects with `PQconnectdb()`
+  (`ext/pdo_pgsql/pgsql_driver.c`), which blocks the whole child, so 2 children
+  connect one at a time each; its queries do not block. With the pool this does not
+  happen.
+- **The tail is longer side by side:** while the median is lower, p99 is higher
+  in several cells (47.5 ms without a database, 89 ms for PostgreSQL with a slow
+  query, 40 ms for MySQL selects, pooled). Not investigated yet.
+
+### The numbers
+
+Connections reused:
+
+| endpoint | mode | requests/s | p50, ms | p99, ms | FPM memory, MB |
+|---|---|--:|--:|--:|--:|
+| MySQL, 1 query of 5 ms | classic FPM, 8 children | 1,435 | 44.29 | 48.06 | 106 |
+| MySQL, 1 query of 5 ms | worker, concurrency 1, 8 children | 1,470 | 43.35 | 45.58 | 115 |
+| MySQL, 1 query of 5 ms | worker, concurrency 32, 2 children | 11,105 | 5.59 | 8.01 | 44 |
+| PostgreSQL, 1 query of 5 ms | classic FPM, 8 children | 1,391 | 45.75 | 49.91 | 159 |
+| PostgreSQL, 1 query of 5 ms | worker, concurrency 1, 8 children | 1,415 | 45.02 | 48.12 | 167 |
+| PostgreSQL, 1 query of 5 ms | worker, concurrency 32, 2 children | 8,975 | 6.78 | 89.08 | 61 |
+| MySQL, 5 key selects | classic FPM, 8 children | 6,034 | 10.44 | 14.70 | 159 |
+| MySQL, 5 key selects | worker, concurrency 1, 8 children | 6,763 | 9.38 | 13.13 | 167 |
+| MySQL, 5 key selects | worker, concurrency 32, 2 children | 10,631 | 5.53 | 39.98 | 62 |
+| PostgreSQL, 5 key selects | classic FPM, 8 children | 4,446 | 14.32 | 19.05 | 160 |
+| PostgreSQL, 5 key selects | worker, concurrency 1, 8 children | 5,802 | 11.05 | 16.29 | 167 |
+| PostgreSQL, 5 key selects | worker, concurrency 32, 2 children | 6,049 | 10.32 | 19.11 | 60 |
+
+A connection per request:
+
+| endpoint | mode | requests/s | p50, ms | p99, ms | FPM memory, MB |
+|---|---|--:|--:|--:|--:|
+| no database | classic FPM, 8 children | 34,113 | 1.79 | 3.40 | 98 |
+| no database | worker, concurrency 1, 8 children | 36,345 | 1.71 | 2.92 | 108 |
+| no database | worker, concurrency 32, 2 children | 46,746 | 1.18 | 47.53 | 40 |
+| MySQL, 1 query of 5 ms | classic FPM, 8 children | 1,352 | 47.02 | 51.42 | 106 |
+| MySQL, 1 query of 5 ms | worker, concurrency 1, 8 children | 1,373 | 46.34 | 50.00 | 114 |
+| MySQL, 1 query of 5 ms | worker, concurrency 32, 2 children | 4,773 | 13.05 | 75.56 | 44 |
+| PostgreSQL, 1 query of 5 ms | classic FPM, 8 children | 347 | 181.89 | 226.72 | 159 |
+| PostgreSQL, 1 query of 5 ms | worker, concurrency 1, 8 children | 344 | 184.70 | 209.26 | 167 |
+| PostgreSQL, 1 query of 5 ms | worker, concurrency 32, 2 children | 208 | 298.42 | 436.31 | 63 |
+| MySQL, 5 key selects | classic FPM, 8 children | 4,154 | 15.11 | 23.02 | 159 |
+| MySQL, 5 key selects | worker, concurrency 1, 8 children | 4,142 | 15.28 | 19.85 | 167 |
+| MySQL, 5 key selects | worker, concurrency 32, 2 children | 4,201 | 14.44 | 37.17 | 61 |
+| PostgreSQL, 5 key selects | classic FPM, 8 children | 363 | 173.47 | 227.45 | 159 |
+| PostgreSQL, 5 key selects | worker, concurrency 1, 8 children | 375 | 168.88 | 200.40 | 167 |
+| PostgreSQL, 5 key selects | worker, concurrency 32, 2 children | 200 | 316.04 | 425.17 | 64 |
+
+No run had socket errors or non-2xx responses, except one socket error in the
+PostgreSQL key selects, concurrency 32, connection per request.
+
+### Running it again
+
+`docs/worker-benchmark/run.sh` runs a series; `charts.py` draws the charts from
+`results-new.csv` and `results-reuse.csv` (needs matplotlib). The databases need a
+`bench` user and database with a table `items (id INT PRIMARY KEY, name
+VARCHAR(64))` of 1000 rows; for MySQL 8 without OpenSSL in PHP the user takes
+`mysql_native_password`.
+
+```bash
+cd docs/worker-benchmark
+FPM=/path/to/sapi/fpm/php-fpm CONN=new ./run.sh
+FPM=/path/to/sapi/fpm/php-fpm CONN=reuse CASES="sleep:mysql sleep:pgsql pk:mysql pk:pgsql" ./run.sh
+python3 charts.py
+```
+
 ## Known limits
 
 - `max_execution_time` is not enforced in worker mode;

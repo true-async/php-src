@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: S8
+Updated: 2026-12-14 · Active: none
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -100,21 +100,23 @@ nginx, kept connections included.
       done: as the stage's Done when
       tier: T1
 
-## S8 — Comparison with a database
+## S8 — Comparison with a database [done]
 
 Goal: requests per second, latency and memory of classic FPM and of the worker mode
 one at a time and side by side, on endpoints that use MySQL or PostgreSQL (Edmond,
 2026-12-14).
 Done when: every run of the matrix has a result, published with the stand it ran on.
 
-- [ ] S8.1 Stand: a release build from a fresh clone with pdo_mysql, pdo_pgsql and
+- [x] S8.1 Stand: a release build from a fresh clone with pdo_mysql, pdo_pgsql and
       opcache; MySQL and PostgreSQL from apt; nginx; wrk; one application with three
       endpoints: no database, one query of about 5 ms, five primary key selects
       done: each endpoint answers in each of the three modes through nginx
       tier: T1
-- [ ] S8.2 Runs: classic FPM with 8 children, worker with concurrency 1 and 8
+- [x] S8.2 Runs: classic FPM with 8 children, worker with concurrency 1 and 8
       children, worker with concurrency 32 and 2 children; each mode, database and
       endpoint for 30 s with 64 connections; requests per second, p50, p99, FPM memory;
-      a database connection per request in every mode
+      a database connection per request in every mode, and a second series with
+      connections reused: persistent in classic FPM, a PDO pool per worker child
+      (Edmond, 2026-12-14)
       done: the table and its conclusions are published
       tier: T1

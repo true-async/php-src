@@ -1,7 +1,7 @@
 """Draws the charts of the worker mode benchmark from results.csv.
 
 python3 charts.py  (next to results-new.csv and results-reuse.csv; writes
-rps-new.svg, p99-new.svg, rps-reuse.svg, p99-reuse.svg and memory.svg)
+rps-new.svg, p99-new.svg, rps-reuse.svg, p99-reuse.svg and memory.svg from the reuse series)
 """
 import csv
 import os
@@ -101,4 +101,5 @@ for conn, cases, subtitle in (
     grouped(results, cases, "p99_ms", "99th percentile latency, ms",
             f"Latency p99, {subtitle} (lower is better)", f"p99-{conn}.svg",
             lambda v: f"{v:.0f}" if v >= 10 else f"{v:.1f}")
-    memory(results, f"memory-{conn}.svg")
+    if conn == "reuse":
+        memory(results, "memory.svg")
