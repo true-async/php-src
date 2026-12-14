@@ -20,6 +20,8 @@
 #include "fpm_sockets.h"
 #include "fpm_stdio.h"
 #include "zlog.h"
+#include "php.h"
+#include "zend_async_API.h"
 
 
 static int fpm_state = FPM_PCTL_STATE_NORMAL;
@@ -304,13 +306,16 @@ static void fpm_pctl_check_request_timeout(struct timeval *now) /* {{{ */
 		int slowlog_timeout = wp->config->request_slowlog_timeout;
 		struct fpm_child_s *child;
 
+#ifdef ZEND_ASYNC_REQUEST_SWITCH
 		/* A child serving requests side by side cancels the one past the limit
 		 * itself: it is stopped only when it cannot, e.g. a request never gives
-		 * way to the others. */
+		 * way to the others. Without the async extension it serves them one at
+		 * a time (fpm_worker_run()). */
 		if (terminate_timeout && wp->config->worker_script && *wp->config->worker_script
-				&& wp->config->worker_concurrency > 1) {
+				&& wp->config->worker_concurrency > 1 && ZEND_ASYNC_IS_ENABLED()) {
 			terminate_timeout += FPM_WORKER_TERMINATE_GRACE;
 		}
+#endif
 
 		if (terminate_timeout || slowlog_timeout) {
 			for (child = wp->children; child; child = child->next) {

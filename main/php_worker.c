@@ -163,12 +163,17 @@ PHPAPI void php_worker_request_begin(void)
 	php_request_shutdown_functions_isolate();
 }
 
-PHPAPI void php_worker_request_complete(void)
+PHPAPI void php_worker_request_run_shutdown_functions(void)
 {
 	if (php_request_shutdown_functions_isolated()) {
 		php_request_shutdown_functions_run();
 		php_worker_report_late_exception();
 	}
+}
+
+PHPAPI void php_worker_request_complete(void)
+{
+	php_worker_request_run_shutdown_functions();
 
 	zend_try {
 		php_output_end_all();

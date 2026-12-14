@@ -75,6 +75,10 @@ PHPAPI bool php_worker_release_superglobals(void);
  * the request's own stack). Safe to call twice. What they throw is only reported. */
 PHPAPI void php_worker_request_complete(void);
 
+/* Only the shutdown functions of php_worker_request_complete(): the response
+ * status can still change after them. Safe to call twice. */
+PHPAPI void php_worker_request_run_shutdown_functions(void);
+
 /* The request ends in the engine: php_worker_request_complete(), then the
  * modules put back what the request changed, and the request data ($_GET and
  * the like) is dropped so that the destructors of what it held run now.

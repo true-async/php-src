@@ -19,9 +19,23 @@ void fpm_request_finished(void);
 struct fpm_child_s;
 struct timeval;
 
-/* A child serving requests side by side is busy as long as one is in flight:
- * request_terminate_timeout and the slow log run from the oldest, accepted. */
-void fpm_request_oldest_in_flight(const struct timeval *accepted);
+/* What the scoreboard shows of a request, kept aside while a child serving
+ * requests side by side shows another one. */
+struct fpm_request_shown {
+	struct timeval accepted;
+	char request_uri[512];
+	char query_string[2048];
+	char request_method[16];
+	size_t content_length;
+	char script_filename[512];
+	char auth_user[32];
+};
+
+/* Keeps what fpm_request_info() wrote; accepted is the caller's. */
+void fpm_request_keep_shown(struct fpm_request_shown *shown);
+/* Shows a request kept aside as the one executing: request_terminate_timeout, the
+ * slow log and the request's duration run from its accepted. */
+void fpm_request_show(const struct fpm_request_shown *shown);
 
 /* Seconds past request_terminate_timeout after which the master stops a child
  * serving requests side by side: the child cancels the request at the limit. */

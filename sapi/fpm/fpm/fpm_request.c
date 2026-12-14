@@ -169,7 +169,26 @@ void fpm_request_executing(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
-void fpm_request_oldest_in_flight(const struct timeval *accepted)
+void fpm_request_keep_shown(struct fpm_request_shown *shown)
+{
+	struct fpm_scoreboard_proc_s *proc;
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	strlcpy(shown->request_uri, proc->request_uri, sizeof(shown->request_uri));
+	strlcpy(shown->query_string, proc->query_string, sizeof(shown->query_string));
+	strlcpy(shown->request_method, proc->request_method, sizeof(shown->request_method));
+	shown->content_length = proc->content_length;
+	strlcpy(shown->script_filename, proc->script_filename, sizeof(shown->script_filename));
+	strlcpy(shown->auth_user, proc->auth_user, sizeof(shown->auth_user));
+	fpm_scoreboard_proc_release(proc);
+}
+
+void fpm_request_show(const struct fpm_request_shown *shown)
 {
 	struct fpm_scoreboard_proc_s *proc;
 	struct timeval now;
@@ -183,8 +202,14 @@ void fpm_request_oldest_in_flight(const struct timeval *accepted)
 	}
 
 	proc->request_stage = FPM_REQUEST_EXECUTING;
-	proc->accepted = *accepted;
 	proc->tv = now;
+	proc->accepted = shown->accepted;
+	strlcpy(proc->request_uri, shown->request_uri, sizeof(proc->request_uri));
+	strlcpy(proc->query_string, shown->query_string, sizeof(proc->query_string));
+	strlcpy(proc->request_method, shown->request_method, sizeof(proc->request_method));
+	proc->content_length = shown->content_length;
+	strlcpy(proc->script_filename, shown->script_filename, sizeof(proc->script_filename));
+	strlcpy(proc->auth_user, shown->auth_user, sizeof(proc->auth_user));
 	fpm_scoreboard_proc_release(proc);
 }
 

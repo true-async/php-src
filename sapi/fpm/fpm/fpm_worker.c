@@ -84,8 +84,10 @@ ZEND_TLS struct {
 
 #ifdef ZEND_ASYNC_REQUEST_SWITCH
 static bool fpm_worker_side_by_side(void);
+static void fpm_worker_scoreboard_end(void);
 #else
 # define fpm_worker_side_by_side() false
+# define fpm_worker_scoreboard_end() fpm_request_end()
 #endif
 
 /* The child has to exit. */
@@ -230,7 +232,7 @@ static void fpm_worker_end_request(bool others_running)
 
 	fpm_main_close_request_body();
 
-	fpm_request_end();
+	fpm_worker_scoreboard_end();
 	fpm_log_write(NULL);
 
 	zend_try {
@@ -370,6 +372,15 @@ static bool fpm_worker_accept(bool (*idle)(void))
  * Kept connections are not reused: a free slot waits on the listen socket only.
  */
 
+typedef enum {
+	FPM_WORKER_TERMINATE_NONE,
+	/* the timer fired, the request is about to be cancelled */
+	FPM_WORKER_TERMINATE_FIRED,
+	FPM_WORKER_TERMINATE_CANCELLED,
+	/* the time out is logged and answered */
+	FPM_WORKER_TERMINATE_REPORTED,
+} fpm_worker_terminate_state;
+
 typedef struct {
 	fcgi_request *request;
 	/* the request's Scope; NULL while the slot is free */
@@ -384,12 +395,13 @@ typedef struct {
 	/* what fpm_worker keeps of the request, while it is set aside */
 	bool counted;
 	int request_body_fd;
-	/* when the request was taken, on the clock of the scoreboard */
-	struct timeval accepted;
-	/* request_terminate_timeout, while the handler runs */
+	/* what the scoreboard shows of the request while another one is shown */
+	struct fpm_request_shown shown;
+	/* request_terminate_timeout, from when the request is taken until it is sent */
 	zend_async_event_t *terminate_timer;
-	/* the request ran past request_terminate_timeout */
-	bool timed_out;
+	fpm_worker_terminate_state terminate;
+	/* the handler was called: code of the application runs for the request */
+	bool application_ran;
 } fpm_worker_slot;
 
 ZEND_TLS struct {
@@ -476,23 +488,47 @@ static void fpm_worker_report_busy(void)
 	}
 }
 
-/* A request that ended left the scoreboard finished: it shows the oldest request
- * still in flight. */
+/* The scoreboard has one entry for the child: while requests are in flight it
+ * shows the oldest one as executing, whichever request wrote to it last.
+ * request_terminate_timeout is measured from it by the master. */
 static void fpm_worker_report_oldest(const fpm_worker_slot *ended)
 {
-	const struct timeval *oldest = NULL;
+	const fpm_worker_slot *oldest = NULL;
 
 	for (int i = 0; i < fpm_worker_async.size; i++) {
 		const fpm_worker_slot *slot = &fpm_worker_async.slots[i];
 
-		if (slot != ended && slot->scope != NULL && (oldest == NULL || timercmp(&slot->accepted, oldest, <))) {
-			oldest = &slot->accepted;
+		if (slot != ended && slot->scope != NULL
+				&& (oldest == NULL || timercmp(&slot->shown.accepted, &oldest->shown.accepted, <))) {
+			oldest = slot;
 		}
 	}
 
 	if (oldest != NULL) {
-		fpm_request_oldest_in_flight(oldest);
+		fpm_request_show(&oldest->shown);
 	}
+}
+
+/* The request's duration runs from when it was taken. It is in flight until it
+ * is sent, so the child stays busy. */
+static void fpm_worker_scoreboard_end(void)
+{
+	fpm_worker_slot *slot = NULL;
+
+	for (int i = 0; fpm_worker_side_by_side() && i < fpm_worker_async.size; i++) {
+		if (fpm_worker_async.slots[i].request == fpm_worker.request) {
+			slot = &fpm_worker_async.slots[i];
+		}
+	}
+
+	if (slot == NULL) {
+		fpm_request_end();
+		return;
+	}
+
+	fpm_request_show(&slot->shown);
+	fpm_request_end();
+	fpm_worker_report_oldest(NULL);
 }
 
 /* A request is counted towards pm.max_requests when it is taken (fpm_worker_start()),
@@ -552,14 +588,23 @@ static void fpm_worker_terminate(void)
 	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
 
 	/* the request may have ended meanwhile, and the slot taken by another one */
-	if (!slot->timed_out || slot->scope == NULL) {
+	if (slot->terminate != FPM_WORKER_TERMINATE_FIRED || slot->scope == NULL) {
 		return;
 	}
+
+	slot->terminate = FPM_WORKER_TERMINATE_CANCELLED;
 
 	zend_object *exception = zend_async_new_exception(ZEND_ASYNC_EXCEPTION_CANCELLATION,
 		"The request has run longer than request_terminate_timeout (%d s)", fpm_php_request_terminate_timeout());
 
 	ZEND_ASYNC_SCOPE_CANCEL(slot->scope, exception, true, false);
+
+	/* e.g. from a handler of the Scope: left here it would cancel the worker script */
+	if (EG(exception)) {
+		zlog(ZLOG_WARNING, "child %d: cancelling a request past request_terminate_timeout threw %s",
+			(int) getpid(), ZSTR_VAL(EG(exception)->ce->name));
+		zend_clear_exception();
+	}
 }
 
 typedef struct {
@@ -573,16 +618,18 @@ static void fpm_worker_terminate_timer_fired(zend_async_event_t *event, zend_asy
 	fpm_worker_slot *slot = ((fpm_worker_terminate_callback *) callback)->slot;
 
 	fpm_worker_stop_terminate_timer(slot);
-	slot->timed_out = true;
+	slot->terminate = FPM_WORKER_TERMINATE_FIRED;
 
-	/* past its graceful shutdown the script has cancelled its requests already */
-	if (ZEND_ASYNC_MAIN_SCOPE == NULL) {
+	/* in its graceful shutdown the script cancels its requests itself */
+	if (ZEND_ASYNC_GRACEFUL_SHUTDOWN || ZEND_ASYNC_MAIN_SCOPE == NULL) {
 		return;
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_MAIN_SCOPE);
 
 	if (coroutine == NULL) {
+		zlog(ZLOG_WARNING, "child %d: could not cancel a request past request_terminate_timeout", (int) getpid());
+		zend_clear_exception();
 		return;
 	}
 
@@ -595,7 +642,7 @@ static void fpm_worker_start_terminate_timer(fpm_worker_slot *slot)
 {
 	int timeout = fpm_php_request_terminate_timeout();
 
-	slot->timed_out = false;
+	slot->terminate = FPM_WORKER_TERMINATE_NONE;
 	if (timeout <= 0) {
 		return;
 	}
@@ -620,6 +667,8 @@ static void fpm_worker_start_terminate_timer(fpm_worker_slot *slot)
 		return;
 	}
 
+	/* the loop's clock is as old as the last time the reactor ran */
+	ZEND_ASYNC_TIMER_SET_REFRESH_CLOCK(timer);
 	if (!timer->base.start(&timer->base)) {
 		timer->base.dispose(&timer->base);
 		zlog(ZLOG_WARNING, "child %d: no timer for request_terminate_timeout", (int) getpid());
@@ -630,18 +679,33 @@ static void fpm_worker_start_terminate_timer(fpm_worker_slot *slot)
 	slot->terminate_timer = &timer->base;
 }
 
-/* The request ran past request_terminate_timeout: it gets 500, as when the master
- * stops a child that serves one request at a time. */
-static void fpm_worker_timed_out(fpm_worker_slot *slot)
+/* The request was cancelled past request_terminate_timeout: it gets 500, as when
+ * the master stops a child that serves one request at a time. Code of the
+ * application stopped half way through, wherever it was: the script is restarted
+ * once the other requests are done. */
+static void fpm_worker_report_timed_out(fpm_worker_slot *slot)
 {
-	char *query_string = fpm_php_query_string();
+	if (slot->terminate != FPM_WORKER_TERMINATE_CANCELLED) {
+		return;
+	}
+
+	slot->terminate = FPM_WORKER_TERMINATE_REPORTED;
 
 	zlog(ZLOG_WARNING, "child %d, request \"%s %s%s%s\" execution timed out (%d sec), cancelled",
-		(int) getpid(), fpm_php_request_method(), fpm_php_request_uri(), query_string && *query_string ? "?" : "",
-		query_string ? query_string : "", fpm_php_request_terminate_timeout());
+		(int) getpid(), slot->shown.request_method, slot->shown.request_uri, *slot->shown.query_string ? "?" : "",
+		slot->shown.query_string, fpm_php_request_terminate_timeout());
 
 	if (!SG(headers_sent)) {
 		SG(sapi_headers).http_response_code = 500;
+	}
+
+	if (slot->application_ran) {
+		fpm_worker.restart = true;
+	}
+
+	/* the cancellation reached code of FPM, e.g. reading the body */
+	if (EG(exception) && instanceof_function(EG(exception)->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		zend_clear_exception();
 	}
 }
 
@@ -655,10 +719,10 @@ static void fpm_worker_call_handler(fpm_worker_slot *slot)
 {
 	zval retval;
 
+	slot->application_ran = true;
 	ZVAL_UNDEF(&retval);
 	zend_call_known_fcc(&slot->handler, &retval, 0, NULL, NULL);
 	zval_ptr_dtor(&retval);
-	fpm_worker_stop_terminate_timer(slot);
 
 	if (php_worker_ran_out_of_memory()) {
 		zend_bailout();
@@ -666,18 +730,14 @@ static void fpm_worker_call_handler(fpm_worker_slot *slot)
 
 	zend_object *exception = php_worker_take_exception();
 
-	if (slot->timed_out) {
-		fpm_worker_timed_out(slot);
-		if (exception != NULL
-				&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
-			/* the application stopped half way through, wherever it was */
-			OBJ_RELEASE(exception);
-			fpm_worker.restart = true;
-			return;
-		}
+	if (exception == NULL) {
+		return;
 	}
 
-	if (exception == NULL) {
+	if (slot->terminate == FPM_WORKER_TERMINATE_CANCELLED
+			&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		/* answered by fpm_worker_report_timed_out() */
+		OBJ_RELEASE(exception);
 		return;
 	}
 
@@ -728,18 +788,26 @@ static void fpm_worker_serve(void)
 		php_worker_boot_done();
 	}
 
-	if (fpm_worker_read_request() && !fpm_status_handle_request()) {
+	bool read = fpm_worker_read_request();
+
+	fpm_request_keep_shown(&slot->shown);
+	fpm_worker_report_oldest(NULL);
+
+	if (read && slot->terminate != FPM_WORKER_TERMINATE_CANCELLED && !fpm_status_handle_request()) {
 		PG(ignore_user_abort) = 1;
-		fpm_request_executing();
 		EG(exit_status) = 0;
 		fpm_worker_call_handler(slot);
 	}
 
 	/* Shutdown functions and output handlers may give way, and other requests
 	 * start or end meanwhile: who else runs is known only once they are done. */
-	fpm_worker_stop_terminate_timer(slot);
+	php_worker_request_run_shutdown_functions();
+	fpm_worker_report_timed_out(slot);
 	php_worker_request_complete();
 	fpm_worker_end_request(fpm_worker_async.in_flight > 1);
+	fpm_worker_stop_terminate_timer(slot);
+	/* cancelled while the response was sent */
+	fpm_worker_report_timed_out(slot);
 	fpm_worker_report_oldest(slot);
 	fpm_worker_enter_idle_outside_coroutine();
 
@@ -802,7 +870,8 @@ static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handl
 	coroutine->internal_entry = fpm_worker_serve;
 	coroutine->extended_data = slot;
 	slot->scope = scope;
-	fpm_clock_get(&slot->accepted);
+	slot->application_ran = false;
+	fpm_clock_get(&slot->shown.accepted);
 	fpm_worker_start_terminate_timer(slot);
 	zend_fcc_dup(&slot->handler, handler);
 	fpm_worker_async.in_flight++;
