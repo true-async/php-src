@@ -51,6 +51,7 @@
 
 #include "fpm.h"
 #include "fpm_php.h"
+#include "fpm_clock.h"
 #include "fpm_request.h"
 #include "fpm_log.h"
 #include "fpm_status.h"
@@ -383,6 +384,12 @@ typedef struct {
 	/* what fpm_worker keeps of the request, while it is set aside */
 	bool counted;
 	int request_body_fd;
+	/* when the request was taken, on the clock of the scoreboard */
+	struct timeval accepted;
+	/* request_terminate_timeout, while the handler runs */
+	zend_async_event_t *terminate_timer;
+	/* the request ran past request_terminate_timeout */
+	bool timed_out;
 } fpm_worker_slot;
 
 ZEND_TLS struct {
@@ -469,6 +476,25 @@ static void fpm_worker_report_busy(void)
 	}
 }
 
+/* A request that ended left the scoreboard finished: it shows the oldest request
+ * still in flight. */
+static void fpm_worker_report_oldest(const fpm_worker_slot *ended)
+{
+	const struct timeval *oldest = NULL;
+
+	for (int i = 0; i < fpm_worker_async.size; i++) {
+		const fpm_worker_slot *slot = &fpm_worker_async.slots[i];
+
+		if (slot != ended && slot->scope != NULL && (oldest == NULL || timercmp(&slot->accepted, oldest, <))) {
+			oldest = &slot->accepted;
+		}
+	}
+
+	if (oldest != NULL) {
+		fpm_request_oldest_in_flight(oldest);
+	}
+}
+
 /* A request is counted towards pm.max_requests when it is taken (fpm_worker_start()),
  * so that requests dropped by a dying script count too. */
 static bool fpm_worker_draining(void)
@@ -507,6 +533,118 @@ static void fpm_worker_wake_waiter(void)
 	}
 }
 
+static void fpm_worker_stop_terminate_timer(fpm_worker_slot *slot)
+{
+	zend_async_event_t *timer = slot->terminate_timer;
+
+	if (timer == NULL) {
+		return;
+	}
+
+	slot->terminate_timer = NULL;
+	timer->stop(timer);
+	timer->dispose(timer);
+}
+
+/* A coroutine of its own cancels the request: the timer fires in the scheduler. */
+static void fpm_worker_terminate(void)
+{
+	fpm_worker_slot *slot = ZEND_ASYNC_CURRENT_COROUTINE->extended_data;
+
+	/* the request may have ended meanwhile, and the slot taken by another one */
+	if (!slot->timed_out || slot->scope == NULL) {
+		return;
+	}
+
+	zend_object *exception = zend_async_new_exception(ZEND_ASYNC_EXCEPTION_CANCELLATION,
+		"The request has run longer than request_terminate_timeout (%d s)", fpm_php_request_terminate_timeout());
+
+	ZEND_ASYNC_SCOPE_CANCEL(slot->scope, exception, true, false);
+}
+
+typedef struct {
+	zend_async_event_callback_t base;
+	fpm_worker_slot *slot;
+} fpm_worker_terminate_callback;
+
+static void fpm_worker_terminate_timer_fired(zend_async_event_t *event, zend_async_event_callback_t *callback,
+	void *result, zend_object *exception)
+{
+	fpm_worker_slot *slot = ((fpm_worker_terminate_callback *) callback)->slot;
+
+	fpm_worker_stop_terminate_timer(slot);
+	slot->timed_out = true;
+
+	/* past its graceful shutdown the script has cancelled its requests already */
+	if (ZEND_ASYNC_MAIN_SCOPE == NULL) {
+		return;
+	}
+
+	zend_coroutine_t *coroutine = ZEND_ASYNC_SPAWN_WITH(ZEND_ASYNC_MAIN_SCOPE);
+
+	if (coroutine == NULL) {
+		return;
+	}
+
+	coroutine->internal_entry = fpm_worker_terminate;
+	coroutine->extended_data = slot;
+}
+
+/* Without the timer the master still stops the child, FPM_WORKER_TERMINATE_GRACE later. */
+static void fpm_worker_start_terminate_timer(fpm_worker_slot *slot)
+{
+	int timeout = fpm_php_request_terminate_timeout();
+
+	slot->timed_out = false;
+	if (timeout <= 0) {
+		return;
+	}
+
+	zend_async_timer_event_t *timer = ZEND_ASYNC_NEW_TIMER_EVENT((zend_ulong) timeout * 1000, false);
+
+	if (timer == NULL) {
+		zlog(ZLOG_WARNING, "child %d: no timer for request_terminate_timeout", (int) getpid());
+		zend_clear_exception();
+		return;
+	}
+
+	fpm_worker_terminate_callback *callback = (fpm_worker_terminate_callback *) ZEND_ASYNC_EVENT_CALLBACK_EX(
+		fpm_worker_terminate_timer_fired, sizeof(fpm_worker_terminate_callback));
+
+	callback->slot = slot;
+	if (!timer->base.add_callback(&timer->base, &callback->base)) {
+		ZEND_ASYNC_EVENT_CALLBACK_RELEASE(&callback->base);
+		timer->base.dispose(&timer->base);
+		zlog(ZLOG_WARNING, "child %d: no timer for request_terminate_timeout", (int) getpid());
+		zend_clear_exception();
+		return;
+	}
+
+	if (!timer->base.start(&timer->base)) {
+		timer->base.dispose(&timer->base);
+		zlog(ZLOG_WARNING, "child %d: no timer for request_terminate_timeout", (int) getpid());
+		zend_clear_exception();
+		return;
+	}
+
+	slot->terminate_timer = &timer->base;
+}
+
+/* The request ran past request_terminate_timeout: it gets 500, as when the master
+ * stops a child that serves one request at a time. */
+static void fpm_worker_timed_out(fpm_worker_slot *slot)
+{
+	char *query_string = fpm_php_query_string();
+
+	zlog(ZLOG_WARNING, "child %d, request \"%s %s%s%s\" execution timed out (%d sec), cancelled",
+		(int) getpid(), fpm_php_request_method(), fpm_php_request_uri(), query_string && *query_string ? "?" : "",
+		query_string ? query_string : "", fpm_php_request_terminate_timeout());
+
+	if (!SG(headers_sent)) {
+		SG(sapi_headers).http_response_code = 500;
+	}
+}
+
 /* Calls the handler of the worker script. An exception it did not handle may
  * have left the application half way through something: it is reported, the
  * request gets 500 and the script is restarted once the others are done. A fatal
@@ -520,12 +658,24 @@ static void fpm_worker_call_handler(fpm_worker_slot *slot)
 	ZVAL_UNDEF(&retval);
 	zend_call_known_fcc(&slot->handler, &retval, 0, NULL, NULL);
 	zval_ptr_dtor(&retval);
+	fpm_worker_stop_terminate_timer(slot);
 
 	if (php_worker_ran_out_of_memory()) {
 		zend_bailout();
 	}
 
 	zend_object *exception = php_worker_take_exception();
+
+	if (slot->timed_out) {
+		fpm_worker_timed_out(slot);
+		if (exception != NULL
+				&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+			/* the application stopped half way through, wherever it was */
+			OBJ_RELEASE(exception);
+			fpm_worker.restart = true;
+			return;
+		}
+	}
 
 	if (exception == NULL) {
 		return;
@@ -587,8 +737,10 @@ static void fpm_worker_serve(void)
 
 	/* Shutdown functions and output handlers may give way, and other requests
 	 * start or end meanwhile: who else runs is known only once they are done. */
+	fpm_worker_stop_terminate_timer(slot);
 	php_worker_request_complete();
 	fpm_worker_end_request(fpm_worker_async.in_flight > 1);
+	fpm_worker_report_oldest(slot);
 	fpm_worker_enter_idle_outside_coroutine();
 
 	slot->bound = false;
@@ -650,6 +802,8 @@ static bool fpm_worker_start(fpm_worker_slot *slot, zend_fcall_info_cache *handl
 	coroutine->internal_entry = fpm_worker_serve;
 	coroutine->extended_data = slot;
 	slot->scope = scope;
+	fpm_clock_get(&slot->accepted);
+	fpm_worker_start_terminate_timer(slot);
 	zend_fcc_dup(&slot->handler, handler);
 	fpm_worker_async.in_flight++;
 	fpm_worker.counter.requests++;
@@ -743,6 +897,7 @@ static void fpm_worker_side_by_side_abandon(void)
 
 		zlog(ZLOG_WARNING, "child %d: the worker script ended under a request in flight, its connection is closed",
 			(int) getpid());
+		fpm_worker_stop_terminate_timer(slot);
 		fcgi_close(slot->request, 1, 0);
 		if (slot->request_body_fd >= 0) {
 			close(slot->request_body_fd);

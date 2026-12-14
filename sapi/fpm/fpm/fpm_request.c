@@ -169,6 +169,25 @@ void fpm_request_executing(void)
 	fpm_scoreboard_proc_release(proc);
 }
 
+void fpm_request_oldest_in_flight(const struct timeval *accepted)
+{
+	struct fpm_scoreboard_proc_s *proc;
+	struct timeval now;
+
+	fpm_clock_get(&now);
+
+	proc = fpm_scoreboard_proc_acquire(NULL, -1, 0);
+	if (proc == NULL) {
+		zlog(ZLOG_WARNING, "failed to acquire proc scoreboard");
+		return;
+	}
+
+	proc->request_stage = FPM_REQUEST_EXECUTING;
+	proc->accepted = *accepted;
+	proc->tv = now;
+	fpm_scoreboard_proc_release(proc);
+}
+
 void fpm_request_end(void)
 {
 	struct fpm_scoreboard_proc_s *proc;

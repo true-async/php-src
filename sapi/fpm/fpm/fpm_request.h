@@ -19,6 +19,14 @@ void fpm_request_finished(void);
 struct fpm_child_s;
 struct timeval;
 
+/* A child serving requests side by side is busy as long as one is in flight:
+ * request_terminate_timeout and the slow log run from the oldest, accepted. */
+void fpm_request_oldest_in_flight(const struct timeval *accepted);
+
+/* Seconds past request_terminate_timeout after which the master stops a child
+ * serving requests side by side: the child cancels the request at the limit. */
+#define FPM_WORKER_TERMINATE_GRACE 2
+
 void fpm_request_check_timed_out(struct fpm_child_s *child, struct timeval *tv, int terminate_timeout, int slowlog_timeout, int track_finished);
 int fpm_request_is_idle(struct fpm_child_s *child);
 const char *fpm_request_get_stage_name(int stage);

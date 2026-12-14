@@ -319,6 +319,16 @@ class Response extends BaseResponse
     }
 
     /**
+     * Get the status header, null for none or an invalid response.
+     *
+     * @return string|null
+     */
+    public function getStatus(): ?string
+    {
+        return $this->getHeaders()['status'] ?? null;
+    }
+
+    /**
      * Get response body.
      *
      * @param string $contentType Expect body to have specified content type.

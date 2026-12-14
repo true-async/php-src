@@ -22,6 +22,7 @@
 static char **limit_extensions = NULL;
 static char *worker_script = NULL;
 static int worker_concurrency = 1;
+static int request_terminate_timeout = 0;
 
 
 static int fpm_php_zend_ini_alter_master(char *name, int name_length, char *new_value, int new_value_length, int mode, int stage) /* {{{ */
@@ -220,6 +221,11 @@ int fpm_php_worker_concurrency(void)
 	return worker_concurrency;
 }
 
+int fpm_php_request_terminate_timeout(void)
+{
+	return request_terminate_timeout;
+}
+
 int fpm_php_init_child(struct fpm_worker_pool_s *wp) /* {{{ */
 {
 	if (wp->config->worker_script && *wp->config->worker_script) {
@@ -231,6 +237,7 @@ int fpm_php_init_child(struct fpm_worker_pool_s *wp) /* {{{ */
 		if (wp->config->worker_concurrency > 1) {
 			worker_concurrency = wp->config->worker_concurrency;
 		}
+		request_terminate_timeout = wp->config->request_terminate_timeout;
 	}
 
 	if (0 > fpm_php_apply_defines(wp) ||

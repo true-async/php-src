@@ -34,6 +34,8 @@ int fpm_php_init_child(struct fpm_worker_pool_s *wp);
 const char *fpm_php_worker_script(void);
 /* How many requests a child of a worker pool serves at once, 1 or more. */
 int fpm_php_worker_concurrency(void);
+/* request_terminate_timeout of a worker pool, in seconds, 0 for none. */
+int fpm_php_request_terminate_timeout(void);
 char *fpm_php_script_filename(void);
 char *fpm_php_request_uri(void);
 char *fpm_php_request_method(void);

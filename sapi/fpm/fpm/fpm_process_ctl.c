@@ -304,6 +304,14 @@ static void fpm_pctl_check_request_timeout(struct timeval *now) /* {{{ */
 		int slowlog_timeout = wp->config->request_slowlog_timeout;
 		struct fpm_child_s *child;
 
+		/* A child serving requests side by side cancels the one past the limit
+		 * itself: it is stopped only when it cannot, e.g. a request never gives
+		 * way to the others. */
+		if (terminate_timeout && wp->config->worker_script && *wp->config->worker_script
+				&& wp->config->worker_concurrency > 1) {
+			terminate_timeout += FPM_WORKER_TERMINATE_GRACE;
+		}
+
 		if (terminate_timeout || slowlog_timeout) {
 			for (child = wp->children; child; child = child->next) {
 				fpm_request_check_timed_out(child, now, terminate_timeout, slowlog_timeout, track_finished);
