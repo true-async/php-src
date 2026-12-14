@@ -1,6 +1,6 @@
 # PLAN
 
-Updated: 2026-12-14 · Active: S5
+Updated: 2026-12-14 · Active: none
 
 Destination: an FPM pool with `worker.script` and `worker.concurrency > 1` serves
 overlapping requests in one child over the TrueAsync ABI (`Zend/zend_async_API.h`):
@@ -18,7 +18,7 @@ Where: branch `true-async-fpm` of php-src and of php-async, experimental (Edmond
 with `--enable-async-request-switch`: the scheduler reports a change of request Scope
 through `zend_async_request_switch_handler` only in that build.
 
-## S5 — Kept connections with requests side by side
+## S5 — Kept connections with requests side by side [done]
 
 Goal: a client that keeps its FastCGI connection open (nginx `fastcgi_keep_conn`)
 sends request after request on it with `worker.concurrency > 1`, as with one request
@@ -38,7 +38,7 @@ Tests: interleaved
       tier: T2 · role: Critic
       known: near `pm.max_requests` a connection that sends nothing holds the last
       free place for up to 5 s; in a pool of one child the next client waits for it
-- [ ] S5.2 Kept connections are reused
+- [x] S5.2 Kept connections are reused (95663f58c21, 1d9d77f7cb1)
       after the response a kept connection goes back to its coroutine for the next
       request; a connection without a request is closed with `force`; once the child
       drains (reload, `pm.max_requests`, opcache restart, SIGQUIT) every request that
@@ -50,3 +50,12 @@ Tests: interleaved
       socket, three responses, the server did not close it; with concurrency 2 two
       clients hold idle kept connections and a third client is answered
       tier: T2 · role: Critic
+      changed: a script restart keeps idle and unread kept connections for the next
+      run; only a connection whose request was being read when the script died is
+      closed
+      known: idle kept connections are not pending, so a child near
+      `pm.max_requests` may take up to `worker.concurrency` more requests; Idle on
+      the scoreboard lets ondemand and dynamic reap a child holding kept connections,
+      and closing an idle connection races a request the client just sent on it
+      (nginx answers 502 to a POST); eviction is per child, so several children may
+      close a connection each for one new client; eviction takes about 0.5–1 s
