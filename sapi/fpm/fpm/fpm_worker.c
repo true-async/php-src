@@ -362,7 +362,6 @@ static bool fpm_worker_accept(bool (*idle)(void))
 		}
 
 		if (read && !fpm_status_handle_request()) {
-			php_worker_request_ready();
 			accepted = true;
 			break;
 		}
@@ -485,6 +484,8 @@ static void fpm_worker_request_switch(zend_async_scope_t *from, zend_async_scope
 		php_request_context_resume(entering->context);
 		fpm_worker.counter.counted = entering->counted;
 		fpm_main_swap_request_body_fd(entering->request_body_fd);
+		/* the fd is the engine's now: it closes it when the request ends */
+		entering->request_body_fd = -1;
 		fpm_worker.request = entering->request;
 		fpm_worker.in_request = true;
 	}
@@ -997,7 +998,13 @@ static void fpm_worker_answer_abandoned(fcgi_request *request)
 	static const char response[] = "Status: 500 Internal Server Error\r\n"
 		"Content-type: text/html; charset=UTF-8\r\n\r\n";
 
-	/* the reactor may be gone with the script: what is left is written at once */
+	/* A coroutine that died while it wrote left part of a record on the wire,
+	 * and the reactor may be gone with the script: no waiting for the client. */
+	if (!fcgi_request_can_end_now(request)) {
+		fcgi_close(request, 1, 0);
+		return;
+	}
+
 	fcgi_request_set_async(request, false);
 	if (!fcgi_request_wrote(request)) {
 		fcgi_write(request, FCGI_STDOUT, response, sizeof(response) - 1);
@@ -1145,6 +1152,8 @@ PHP_FUNCTION(php_worker_handle_request)
 		fpm_worker.stop_reported = true;
 		RETURN_FALSE;
 	}
+
+	php_worker_request_ready();
 
 	/* A client going away must not unwind the worker script. */
 	PG(ignore_user_abort) = 1;

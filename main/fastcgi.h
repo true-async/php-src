@@ -109,6 +109,9 @@ void fcgi_request_set_async(fcgi_request *req, bool async);
 /* Something of the response has been written, sent or buffered, since the
  * connection was accepted. */
 bool fcgi_request_wrote(const fcgi_request *req);
+/* No coroutine is in the middle of a record of the request and its client
+ * takes data at once: the response can be ended without waiting. */
+bool fcgi_request_can_end_now(const fcgi_request *req);
 /* The socket the request accepts its connections from. */
 int fcgi_request_get_listen_socket(fcgi_request *req);
 /* Waits up to "timeout" milliseconds for the next request to arrive */

@@ -1152,6 +1152,9 @@ static int fcgi_read_request(fcgi_request *req)
 	req->ended = 0;
 	req->write_failed = 0;
 	req->wrote = false;
+	/* a coroutine that died in the middle of a record of the last request left these */
+	req->io_depth = 0;
+	req->io_owner = NULL;
 	req->in_len = 0;
 	req->out_hdr = NULL;
 	req->out_pos = req->out_buf;
@@ -1506,6 +1509,12 @@ void fcgi_request_set_idle_hook(fcgi_request *req, bool (*idle)(void))
 bool fcgi_request_wrote(const fcgi_request *req)
 {
 	return req->wrote;
+}
+
+bool fcgi_request_can_end_now(const fcgi_request *req)
+{
+	return req->fd >= 0 && req->io_depth == 0 && !req->write_failed
+		&& php_pollfd_for_ms(req->fd, POLLOUT, 0) > 0;
 }
 
 int fcgi_request_get_listen_socket(fcgi_request *req)
