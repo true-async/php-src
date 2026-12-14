@@ -10,18 +10,28 @@ true_async
 require_once "tester.inc";
 
 $script = __DIR__ . '/worker-async-cancel.worker.src.php';
-file_put_contents($script, <<<'PHP'
+$failed = __DIR__ . '/worker-async-cancel.failed';
+@unlink($failed);
+file_put_contents($script, <<<PHP
 <?php
+\$failed = '$failed';
+PHP . <<<'PHP'
+
 use function Async\spawn;
 use function Async\delay;
 
 $boot = hrtime(true);
 $served = 0;
-spawn(function () {
-    delay(200);
-    // nothing handles it: the scheduler cancels every coroutine, the main one too
-    throw new RuntimeException('ticker failed');
-});
+// only the first run of the script fails: a request that comes while the script
+// restarts gets 503, which is not what this test is about
+if (!is_file($failed)) {
+    spawn(function () use ($failed) {
+        delay(200);
+        touch($failed);
+        // nothing handles it: the scheduler cancels every coroutine, the main one too
+        throw new RuntimeException('ticker failed');
+    });
+}
 
 while (php_worker_handle_request(function () use (&$served, $boot) {
     echo json_encode([getmypid(), $boot, ++$served]);
@@ -70,4 +80,5 @@ Done
 require_once "tester.inc";
 FPM\Tester::clean();
 @unlink(__DIR__ . '/worker-async-cancel.worker.src.php');
+@unlink(__DIR__ . '/worker-async-cancel.failed');
 ?>

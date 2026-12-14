@@ -332,6 +332,14 @@ static bool fpm_worker_accept(bool (*idle)(void))
 			break;
 		}
 
+		/* The wait was cancelled after the connection was taken, e.g. by the
+		 * graceful shutdown that ends the script: fcgi_request_wait() reports
+		 * that as readiness and the request is read anyway. The script is on its
+		 * way out, so the request is answered here and the cancellation goes on
+		 * to the script, as when the wait for a connection is cancelled. */
+		zend_object *cancellation = EG(exception);
+		EG(exception) = NULL;
+
 		fpm_worker_leave_idle();
 		fpm_worker.in_request = true;
 		php_worker_counter_begin(&fpm_worker.counter);
@@ -342,6 +350,16 @@ static bool fpm_worker_accept(bool (*idle)(void))
 		/* every request ends with php_worker_request_end(), the ones FPM answers
 		 * itself too, and that puts back what is recorded here */
 		php_worker_boot_done();
+
+		if (cancellation) {
+			if (read) {
+				SG(sapi_headers).http_response_code = 503;
+			}
+			fpm_worker_end_request(false);
+			fpm_worker_enter_idle();
+			zend_throw_exception_internal(cancellation);
+			break;
+		}
 
 		if (read && !fpm_status_handle_request()) {
 			accepted = true;
@@ -745,16 +763,12 @@ static void fpm_worker_call_handler(fpm_worker_slot *slot)
 		zend_bailout();
 	}
 
+	/* answered by fpm_worker_report_timed_out() */
+	fpm_worker_drop_cancellation(slot);
+
 	zend_object *exception = php_worker_take_exception();
 
 	if (exception == NULL) {
-		return;
-	}
-
-	if (slot->terminate == FPM_WORKER_TERMINATE_CANCELLED
-			&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
-		/* answered by fpm_worker_report_timed_out() */
-		OBJ_RELEASE(exception);
 		return;
 	}
 
@@ -1127,6 +1141,18 @@ PHP_FUNCTION(php_worker_handle_request)
 
 	zend_object *exception = php_worker_take_exception();
 
+	if (exception && ZEND_ASYNC_GRACEFUL_SHUTDOWN
+			&& instanceof_function(exception->ce, ZEND_ASYNC_GET_CE(ZEND_ASYNC_EXCEPTION_CANCELLATION))) {
+		/* the script ends and cancelled the request: nothing went wrong in it */
+		if (!SG(headers_sent)) {
+			SG(sapi_headers).http_response_code = 503;
+		}
+		fpm_worker_end_request(false);
+		fpm_worker_enter_idle();
+		zend_throw_exception_internal(exception);
+		RETURN_THROWS();
+	}
+
 	if (exception) {
 		/* An exception nothing handled may have left the application half way
 		 * through something. Report it, then let fpm_worker_run() finish the
@@ -1278,7 +1304,12 @@ void fpm_worker_run(fcgi_request *request, const char *script, int max_requests,
 		zend_async_add_main_coroutine_start_handler(fpm_worker_main_coroutine_switch);
 		zend_stream_init_filename(&file_handle, script);
 		EG(exit_status) = 0;
-		php_execute_script(&file_handle);
+		/* With coroutines left, php_execute_script() runs the scheduler's
+		 * bailout pass after a fatal error and then bails out again: that ends
+		 * this run of the script, as the fatal error does without coroutines. */
+		zend_try {
+			php_execute_script(&file_handle);
+		} zend_end_try();
 		zend_destroy_file_handle(&file_handle);
 
 		bool ready = fpm_worker.ready;

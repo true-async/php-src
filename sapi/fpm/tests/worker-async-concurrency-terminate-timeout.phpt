@@ -133,7 +133,10 @@ echo 'shutdown function: ', $status($responses[0]), "\n";
 echo 'other: ', $answered([$responses[1]], ['late']), "\n";
 echo 'script restarted: ', $restarted(), "\n";
 
-// a request stopped past the limit does not run its shutdown functions
+// a request stopped past the limit does not run its shutdown functions; neither
+// that request nor one cancelled before its handler hands the cancellation to the
+// application's exception handler
+@unlink($marker);
 $responses = $tester->multiRequest([['query' => 'id=dropped']], readTimeout: 10000, closeAfterRead: true);
 echo 'dropped: ', $status($responses[0]), "\n";
 echo 'script restarted: ', $restarted(), "\n";

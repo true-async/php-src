@@ -1633,7 +1633,11 @@ int fcgi_accept_request(fcgi_request *req)
 						break;
 					}
 					if (ret < 0 && errno != EINTR) {
-						/* e.g. the coroutine that waits is cancelled */
+						/* the coroutine that waits is cancelled: the request is not
+						 * read yet, the next call reads it as on a kept connection */
+						if (EG(exception)) {
+							return -1;
+						}
 						fcgi_close(req, 1, 0);
 						return -1;
 					}
