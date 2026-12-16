@@ -20,6 +20,7 @@
 
 #include "php.h"
 #include "php_ini.h"
+#include "ext/standard/file.h"
 #include "ext/standard/info.h"
 #include "ext/pdo/php_pdo.h"
 #include "ext/pdo/php_pdo_driver.h"
@@ -68,7 +69,7 @@ int _pdo_mysql_error(pdo_dbh_t *dbh, pdo_stmt_t *stmt, const char *file, int lin
 	 * In pool mode with stmt, dbh is template — use stmt->pooled_conn for the real connection. */
 	if (pdo_mysql_errno_ends_session(einfo->errcode)) {
 		pdo_dbh_t *conn_dbh = (stmt && stmt->pooled_conn) ? stmt->pooled_conn : dbh;
-		conn_dbh->conn_broken = true;
+		pdo_pool_mark_broken(conn_dbh);
 	}
 
 	einfo->file = file;
@@ -822,11 +823,38 @@ static int pdo_mysql_get_attribute(pdo_dbh_t *dbh, zend_long attr, zval *return_
 static zend_result pdo_mysql_check_liveness(pdo_dbh_t *dbh)
 {
 	pdo_mysql_db_handle *H = (pdo_mysql_db_handle *)dbh->driver_data;
+	enum_func_status ping_result;
 
 	PDO_DBG_ENTER("pdo_mysql_check_liveness");
 	PDO_DBG_INF_FMT("dbh=%p", dbh);
 
-	if (mysql_ping(H->server)) {
+#ifdef PDO_USE_MYSQLND
+	MYSQLND_VIO *vio = (H != NULL && H->server != NULL) ? H->server->data->vio : NULL;
+	php_stream *stream = vio != NULL ? vio->data->m.get_stream(vio) : NULL;
+	const unsigned int previous_timeout = vio != NULL ? vio->data->options.timeout_read : 0;
+	struct timeval probe_timeout = {1, 0};
+
+	/* A stale pool slot may have been dropped without a FIN (NAT or proxy
+	 * idle timeout). Bound the ping's wait instead of inheriting a read
+	 * timeout that defaults to a day. */
+	if (stream != NULL && dbh->pool != NULL) {
+		php_stream_set_option(stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &probe_timeout);
+	}
+#endif
+
+	ping_result = (H != NULL && H->server != NULL) ? mysql_ping(H->server) : FAIL;
+
+#ifdef PDO_USE_MYSQLND
+	if (stream != NULL && dbh->pool != NULL) {
+		const unsigned int restore_sec = previous_timeout != 0
+			? previous_timeout
+			: (unsigned int)FG(default_socket_timeout);
+		struct timeval restore_timeout = {restore_sec, 0};
+		php_stream_set_option(stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &restore_timeout);
+	}
+#endif
+
+	if (ping_result) {
 		PDO_DBG_RETURN(FAILURE);
 	}
 	PDO_DBG_RETURN(SUCCESS);
@@ -1029,9 +1057,12 @@ static int pdo_mysql_handle_factory(pdo_dbh_t *dbh, zval *driver_options)
 		/* since 5.0.3, the default for this option is 0 if not specified.
 		 * we want the old behaviour
 		 * mysqlnd doesn't support reconnect, thus we don't have "|| defined(PDO_USE_MYSQLND)"
+		 * Pool slots keep reconnect off: a ping that reconnects in place would
+		 * lose init SQL, attributes and cached statements instead of being
+		 * reported dead and replaced by the pool.
 		*/
 		{
-			zend_long reconnect = 1;
+			zend_long reconnect = dbh->pool != NULL ? 0 : 1;
 			mysql_options(H->server, MYSQL_OPT_RECONNECT, (const char*)&reconnect);
 		}
 #endif
