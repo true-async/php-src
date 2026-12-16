@@ -36,6 +36,11 @@ void pdo_pool_destroy(pdo_dbh_t *dbh);
  * or acquired later carry it too. No-op when pooling is disabled. */
 void pdo_pool_record_conn_attribute(pdo_dbh_t *dbh, zend_long attr, zval *value);
 
+/* Mark a slot broken. On the first transition the pool's liveness generation
+ * is bumped, so idle slots verified before the failure are probed before reuse.
+ * Safe after the pool or its template is gone. */
+PDO_API void pdo_pool_mark_broken(pdo_dbh_t *conn);
+
 /* Inspect a statement about to run on a pooled connection and mark the slot
  * when it can leave session state behind (locks for now). A marked slot stays
  * with its coroutine and is reset before anyone else gets it. */

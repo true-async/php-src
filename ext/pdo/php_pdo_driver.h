@@ -542,6 +542,8 @@ struct _pdo_dbh_t {
 	uint32_t pool_stmt_cache_size;	/* configured per-conn prepared-stmt cache capacity (template only); 0 = disabled */
 	bool conn_broken:1;				/* connection lost or protocol desynchronized — must not return to pool */
 	bool pool_session_dirty:1;		/* slot carries session state; pinned, cleaned before reuse */
+	uint64_t pool_liveness_generation;	/* template: bumped when a slot is found broken */
+	uint64_t pool_verified_generation;	/* slot: template generation this slot was last verified at */
 
 	/* Constructor options, so every slot is configured like a direct
 	 * connection. IS_UNDEF without a pool; released in pdo_pool_destroy(). */

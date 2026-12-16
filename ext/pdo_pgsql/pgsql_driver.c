@@ -391,7 +391,7 @@ int _pdo_pgsql_error(pdo_dbh_t *dbh, pdo_stmt_t *stmt, int errcode, const char *
 
 		if (broken) {
 			pdo_dbh_t *conn_dbh = (stmt && stmt->pooled_conn) ? stmt->pooled_conn : dbh;
-			conn_dbh->conn_broken = true;
+			pdo_pool_mark_broken(conn_dbh);
 		}
 	}
 

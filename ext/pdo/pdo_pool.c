@@ -107,6 +107,22 @@ static zend_always_inline void pdo_pool_detach_conn(pdo_dbh_t *conn)
 	}
 }
 
+PDO_API void pdo_pool_mark_broken(pdo_dbh_t *conn)
+{
+	if (conn == NULL || conn->conn_broken) {
+		return;
+	}
+
+	conn->conn_broken = true;
+
+	if (conn->pool != NULL) {
+		pdo_dbh_t *template = (pdo_dbh_t *)conn->pool->user_data;
+		if (template != NULL) {
+			template->pool_liveness_generation++;
+		}
+	}
+}
+
 /* Return a pooled conn to the pool exactly once. Detaching first is what makes
  * this safe: the binding key can drift between acquire and release, so a
  * key-based lookup alone cannot be trusted to find the current owner. */
@@ -554,6 +570,8 @@ static bool pdo_pool_factory(zend_async_pool_t *pool, zval *result)
 		return false;
 	}
 
+	const uint64_t generation = dbh->pool_liveness_generation;
+
 	/* Allocate new dbh structure for the pooled connection */
 	pdo_dbh_t *conn = ecalloc(1, sizeof(pdo_dbh_t));
 
@@ -592,6 +610,9 @@ static bool pdo_pool_factory(zend_async_pool_t *pool, zval *result)
 	/* The connect may have suspended, and the PDO object may be gone. */
 	dbh = (const pdo_dbh_t *)pool->user_data;
 	pdo_pool_apply_conn_attributes(dbh, conn);
+	/* Stamped with the generation read before the connect: a failure during
+	 * the connect leaves the slot stale and probed once on its next acquire. */
+	conn->pool_verified_generation = generation;
 
 	/* After the driver's own init commands, so these win where they overlap. */
 	const pdo_pool_init_sql_result init_sql_result = pdo_pool_exec_init_sql(conn);
@@ -634,10 +655,15 @@ static bool pdo_pool_healthcheck(zend_async_pool_t *pool, zval *resource)
 		return false;
 	}
 
-	if (conn->methods->check_liveness) {
-		return conn->methods->check_liveness(conn) == SUCCESS;
+	const pdo_dbh_t *const template = (const pdo_dbh_t *)pool->user_data;
+	const uint64_t generation = template != NULL ? template->pool_liveness_generation : 0;
+
+	if (conn->methods->check_liveness && conn->methods->check_liveness(conn) != SUCCESS) {
+		pdo_pool_mark_broken(conn);
+		return false;
 	}
 
+	conn->pool_verified_generation = generation;
 	return true;
 }
 
@@ -650,6 +676,11 @@ static bool pdo_pool_before_acquire(zend_async_pool_t *pool, zval *resource)
 		return false;
 	}
 
+	const pdo_dbh_t *const template = (const pdo_dbh_t *)pool->user_data;
+	const uint64_t generation = template != NULL ? template->pool_liveness_generation : 0;
+	const bool stale = conn->pool_verified_generation != generation;
+	const bool was_dirty = conn->pool_session_dirty;
+
 	if (conn->methods->pool_before_acquire && !conn->methods->pool_before_acquire(conn)) {
 		return false;
 	}
@@ -657,6 +688,19 @@ static bool pdo_pool_before_acquire(zend_async_pool_t *pool, zval *resource)
 	/* Drivers with no cleanup hook land here: destroy rather than hand over. */
 	if (conn->pool_session_dirty) {
 		return false;
+	}
+
+	/* A dirty slot was just exercised by its driver's reset: alive, and no
+	 * second round trip is needed. Otherwise a stale slot is probed once; the
+	 * generation was read before the probe, so a parallel failure leaves it
+	 * stale for the next acquire instead of stamping it with an unseen bump. */
+	if (stale) {
+		if (!was_dirty && conn->methods->check_liveness
+			&& conn->methods->check_liveness(conn) != SUCCESS) {
+			return false;
+		}
+
+		conn->pool_verified_generation = generation;
 	}
 
 	/* This slot may predate the setAttribute() calls recorded on the template. */

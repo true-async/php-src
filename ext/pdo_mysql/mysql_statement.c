@@ -238,9 +238,7 @@ static int pdo_mysql_stmt_dtor(pdo_stmt_t *stmt) /* {{{ */
 			 * with 2014. */
 			if (!pdo_mysql_stmt_read_off_results(S)) {
 				/* The slot, not the template: only the slot's flag is read. */
-				if (stmt->pooled_conn != NULL) {
-					stmt->pooled_conn->conn_broken = true;
-				}
+				pdo_pool_mark_broken(stmt->pooled_conn);
 			} else {
 				pdo_pool_stmt_cache_entry_t *evicted = NULL;
 				pdo_pool_stmt_cache_entry_t *entry = pdo_pool_stmt_cache_insert(
@@ -310,7 +308,7 @@ static int pdo_mysql_stmt_dtor(pdo_stmt_t *stmt) /* {{{ */
 
 		/* On the slot, not the template: only the slot's flag is read. */
 		if (stmt->pooled_conn != NULL && pdo_mysql_conn_lost(S->H, 0)) {
-			stmt->pooled_conn->conn_broken = true;
+			pdo_pool_mark_broken(stmt->pooled_conn);
 		}
 	}
 
