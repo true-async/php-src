@@ -274,11 +274,14 @@ static void php_stdiop_init_async_io(php_stdio_stream_data *self, const char *mo
 	if (file_type == FILE_TYPE_PIPE) {
 		/* GetFileType returns FILE_TYPE_PIPE for both named pipes and sockets.
 		 * GetNamedPipeInfo succeeds only for real pipes, not Winsock sockets. */
-		if (self->is_pipe || GetNamedPipeInfo((HANDLE)os_handle, NULL, NULL, NULL, NULL)) {
-			type = ZEND_ASYNC_IO_TYPE_PIPE;
-		} else {
-			type = ZEND_ASYNC_IO_TYPE_TCP;
+		if (!self->is_pipe && !GetNamedPipeInfo((HANDLE)os_handle, NULL, NULL, NULL, NULL)) {
+			/* A socket behind a CRT descriptor is the stdio of a child whose
+			 * parent gave it a ['socket']. proc_open() creates that end without
+			 * overlapped IO, which the reactor needs, so it stays synchronous. */
+			return;
 		}
+
+		type = ZEND_ASYNC_IO_TYPE_PIPE;
 	} else if (file_type == FILE_TYPE_CHAR) {
 		DWORD console_mode;
 		if (GetConsoleMode((HANDLE)os_handle, &console_mode)) {
