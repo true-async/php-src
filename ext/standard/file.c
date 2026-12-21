@@ -882,7 +882,9 @@ PHP_FUNCTION(pclose)
 		GC_ADDREF(context->res);
 	}
 	php_stream_error_operation_begin();
-	FG(pclose_wait) = 1;
+	/* Only the destructor of a process handle reads it. The close may suspend,
+	 * and another coroutine releasing such a handle must not wait for its child. */
+	FG(pclose_wait) = ZEND_ASYNC_IS_OFF;
 	zend_list_close(stream->res);
 	FG(pclose_wait) = 0;
 	php_stream_error_operation_end(context);
