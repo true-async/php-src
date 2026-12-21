@@ -305,6 +305,13 @@ PHPAPI void php_stream_buffer_lock_release(php_stream_buffer_lock_t *lock);
 /* True once the stream behind the lock has been closed and freed. */
 PHPAPI bool php_stream_buffer_lock_is_closed(php_stream_buffer_lock_t *lock);
 
+/* Async: keeps the stream in memory across user code that may suspend, without
+ * excluding anyone. A close meanwhile closes the buffer lock and is finished by
+ * the last unpin, after which the stream may be gone. False: nothing here can
+ * suspend, and unpin() must not be called. */
+PHPAPI bool php_stream_pin(php_stream *stream);
+PHPAPI void php_stream_unpin(php_stream *stream);
+
 /* allocate a new stream for a particular ops */
 PHPAPI php_stream *_php_stream_alloc(const php_stream_ops *ops, void *abstract,
 		const char *persistent_id, const char *mode STREAMS_DC);
@@ -464,8 +471,8 @@ PHPAPI void php_stream_detach_async_io(void);
 
 /* Async: after a bailout that ended every flow of the script, drops the buffer
  * locks and the pins its interrupted operations left on the open streams, which
- * shutdown functions and destructors may still use. Does nothing without a
- * bailout or while a scheduler is running. */
+ * shutdown functions may still use. Does nothing without a bailout or while a
+ * scheduler is running. */
 PHPAPI void php_stream_forget_bailed_out_operations(void);
 
 END_EXTERN_C()

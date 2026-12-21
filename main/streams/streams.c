@@ -111,11 +111,6 @@ static int stream_free_finish(php_stream *stream);
 static int stream_free_tail(php_stream *stream, int close_options, int preserve_handle, int release_cast,
 		int flush_result, php_stream_context *context);
 
-/* Owner of a side taken before the scheduler has started, when no coroutine
- * exists to name. User code inside the operation, such as a filter, may start
- * the scheduler, and this flow goes on as the main coroutine. */
-#define STREAM_OWNER_MAIN_FLOW ((zend_coroutine_t *) (uintptr_t) 1)
-
 /* Whether an operation started here may be suspended before it returns, by the
  * running coroutine or by user code that starts the scheduler. */
 static zend_always_inline bool stream_may_suspend(void)
@@ -837,8 +832,10 @@ static int stream_free_finish(php_stream *stream)
 		if (EG(exception) != NULL && (zend_is_unwind_exit(old_exception) || zend_is_graceful_exit(old_exception))) {
 			/* What onClose() has thrown must not turn an exit() into an
 			 * exception that the script can catch. */
-			OBJ_RELEASE(EG(exception));
+			zend_object *thrown = EG(exception);
+
 			EG(exception) = old_exception;
+			OBJ_RELEASE(thrown);
 		} else if (EG(exception) != NULL) {
 			zend_exception_set_previous(EG(exception), old_exception);
 		} else {
@@ -1019,17 +1016,16 @@ static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, 
 	php_stream_buffer_lock_t *lock = &block->sides[side];
 
 	if (coroutine == NULL) {
-		/* No coroutine to park: a side that is closed, or that a coroutine cut
-		 * off by a bailout left held, is passed without the lock. */
-		if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_CLOSED(&lock->base)
-				|| (lock->owner != NULL && lock->owner != STREAM_OWNER_MAIN_FLOW))) {
-			return true;
+		/* The scheduler has not started, but user code inside the operation,
+		 * such as a filter, may start it, and another coroutine may close the
+		 * stream then. The caller gets the side without owning it: that pins
+		 * the stream and tells of its close, and excludes nobody, so a filter
+		 * may still wait for a Fiber that uses its stream. */
+		if (EXPECTED(!ZEND_ASYNC_EVENT_IS_CLOSED(&lock->base))) {
+			ZEND_ASYNC_EVENT_ADD_REF(&lock->base);
+			*held = lock;
 		}
 
-		ZEND_ASYNC_EVENT_ADD_REF(&lock->base);
-		lock->owner = STREAM_OWNER_MAIN_FLOW;
-		lock->depth++;
-		*held = lock;
 		return true;
 	}
 
@@ -1042,8 +1038,7 @@ static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, 
 	 * owner: the unpin in stream_buffer_unlock() may free a stream closed
 	 * meanwhile before the event is released. */
 	ZEND_ASYNC_EVENT_ADD_REF(&lock->base);
-	if (lock->owner == coroutine
-			|| (lock->owner == STREAM_OWNER_MAIN_FLOW && ZEND_COROUTINE_IS_MAIN(coroutine))) {
+	if (lock->owner == coroutine) {
 		lock->depth++;
 		*held = lock;
 		return true;
@@ -1066,12 +1061,8 @@ static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, 
 		}
 
 		if (!resumed || UNEXPECTED(EG(exception) != NULL)) {
-			if (lock->owner == coroutine) {
-				/* Granted already, and nobody else would release it. */
-				stream_buffer_unlock_raw(lock);
-			} else {
-				ZEND_ASYNC_EVENT_RELEASE(&lock->base);
-			}
+			/* The lock may already be ours, and nobody else would release it. */
+			stream_buffer_unlock_raw(lock);
 
 			return false;
 		}
@@ -1129,10 +1120,8 @@ static void stream_buffer_unlock_raw(php_stream_buffer_lock_t *lock)
 		return;
 	}
 
-	/* The main flow is not compared with the running coroutine: it has become
-	 * the main one if the scheduler started, and only a holder gets here. */
-	if (stream_buffer_lock_closed(lock)
-			|| (lock->owner != ZEND_ASYNC_CURRENT_COROUTINE && lock->owner != STREAM_OWNER_MAIN_FLOW)
+	/* No owner: the side was taken before the scheduler had started. */
+	if (stream_buffer_lock_closed(lock) || lock->owner == NULL || lock->owner != ZEND_ASYNC_CURRENT_COROUTINE
 			|| --lock->depth > 0) {
 		goto release;
 	}
@@ -1229,6 +1218,22 @@ PHPAPI void php_stream_buffer_lock_release(php_stream_buffer_lock_t *lock)
 PHPAPI bool php_stream_buffer_lock_is_closed(php_stream_buffer_lock_t *lock)
 {
 	return stream_buffer_lock_closed(lock);
+}
+
+PHPAPI bool php_stream_pin(php_stream *stream)
+{
+	if (!stream_may_suspend()) {
+		return false;
+	}
+
+	stream_pin(stream);
+
+	return true;
+}
+
+PHPAPI void php_stream_unpin(php_stream *stream)
+{
+	stream_unpin(stream);
 }
 
 /* }}} */

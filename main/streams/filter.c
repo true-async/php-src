@@ -407,6 +407,10 @@ PHPAPI zend_result php_stream_filter_append_ex(php_stream_filter_chain *chain, p
 		if (UNEXPECTED(php_stream_buffer_lock_is_closed(lock))) {
 			/* A userspace filter suspended, and the stream was closed meanwhile. */
 			php_stream_filter_flush_drain(brig_inp, brig_outp);
+			/* The release may free the stream with its chain; the filter is
+			 * the caller's to free. */
+			php_stream_filter_remove(filter, false);
+			filter->chain = NULL;
 			php_stream_buffer_lock_release(lock);
 			return FAILURE;
 		}
@@ -473,7 +477,7 @@ PHPAPI void php_stream_filter_append(php_stream_filter_chain *chain, php_stream_
 {
 	if (php_stream_filter_append_ex(chain, filter) != SUCCESS) {
 		if (filter->chain != chain) {
-			/* Never linked: the stream was closed before the append started. */
+			/* The stream was closed before the append started or during it. */
 			return;
 		}
 		if (chain->head == filter) {
