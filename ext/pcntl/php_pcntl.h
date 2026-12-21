@@ -48,6 +48,12 @@ ZEND_BEGIN_MODULE_GLOBALS(pcntl)
 	uint16_t num_signals;
 	int last_error;
 	struct php_pcntl_pending_signal *head, *tail, *spares;
+
+	/* Signals whose handler was installed without restart_syscalls */
+	sigset_t interrupting;
+	/* Runs of their handlers so far: a parked coroutine takes a change for the interruption of
+	 * its system call */
+	volatile uint32_t interrupts;
 ZEND_END_MODULE_GLOBALS(pcntl)
 
 #if defined(ZTS) && defined(COMPILE_DL_PCNTL)
