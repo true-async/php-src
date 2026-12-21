@@ -462,6 +462,12 @@ PHPAPI int php_stream_set_option(php_stream *stream, int option, int value, void
 
 PHPAPI void php_stream_detach_async_io(void);
 
+/* Async: after a bailout that ended every flow of the script, drops the buffer
+ * locks and the pins its interrupted operations left on the open streams, which
+ * shutdown functions and destructors may still use. Does nothing without a
+ * bailout or while a scheduler is running. */
+PHPAPI void php_stream_forget_bailed_out_operations(void);
+
 END_EXTERN_C()
 
 
