@@ -275,9 +275,9 @@ static void php_stdiop_init_async_io(php_stdio_stream_data *self, const char *mo
 		/* GetFileType returns FILE_TYPE_PIPE for both named pipes and sockets.
 		 * GetNamedPipeInfo succeeds only for real pipes, not Winsock sockets. */
 		if (!self->is_pipe && !GetNamedPipeInfo((HANDLE)os_handle, NULL, NULL, NULL, NULL)) {
-			/* A socket behind a CRT descriptor is the stdio of a child whose
-			 * parent gave it a ['socket']. proc_open() creates that end without
-			 * overlapped IO, which the reactor needs, so it stays synchronous. */
+			/* A socket given to this process as its stdio stays synchronous: the
+			 * reactor takes a SOCKET, not a CRT descriptor, and it needs overlapped
+			 * IO, which proc_open() leaves out of the child's end of a ['socket']. */
 			return;
 		}
 
