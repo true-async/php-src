@@ -25,28 +25,44 @@ class Suspending extends php_user_filter
 }
 
 stream_filter_register('suspending', 'Suspending');
-$handle = fopen('php://memory', 'w+');
-$filter = stream_filter_append($handle, 'suspending', STREAM_FILTER_WRITE);
 
-$first = new Fiber(fn() => fwrite($handle, 'first'));
-$second = new Fiber(fn() => fwrite($handle, 'second'));
-$first->start();
-$second->start();
+foreach (['write' => STREAM_FILTER_WRITE, 'read' => STREAM_FILTER_READ] as $side => $mode) {
+    echo "$side\n";
+    $handle = fopen('php://memory', 'w+');
+    fwrite($handle, str_repeat('x', 20000));
+    rewind($handle);
+    $filter = stream_filter_append($handle, 'suspending', $mode);
+    $operation = $side === 'write' ? fn() => fwrite($handle, 'data') : fn() => fread($handle, 10);
 
-$first->resume();
-var_dump(stream_filter_remove($filter));
-var_dump(fclose($handle));
+    $first = new Fiber($operation);
+    $second = new Fiber($operation);
+    $first->start();
+    $second->start();
 
-$second->resume();
-var_dump(stream_filter_remove($filter));
-var_dump(fclose($handle));
+    $first->resume();
+    var_dump(@stream_filter_remove($filter));
+    echo error_get_last()['message'], "\n";
+    var_dump(@fclose($handle));
+    echo error_get_last()['message'], "\n";
+
+    $second->resume();
+    var_dump(stream_filter_remove($filter));
+    var_dump(fclose($handle));
+}
 
 ?>
---EXPECTF--
-Warning: stream_filter_remove(): Cannot remove filter while it is being applied in %s on line %d
+--EXPECT--
+write
 bool(false)
-
-Warning: fclose(): cannot close the provided stream, as it must not be manually closed in %s on line %d
+stream_filter_remove(): Cannot remove filter while it is being applied
 bool(false)
+fclose(): cannot close the provided stream, as it must not be manually closed
+bool(true)
+bool(true)
+read
+bool(false)
+stream_filter_remove(): Cannot remove filter while it is being applied
+bool(false)
+fclose(): cannot close the provided stream, as it must not be manually closed
 bool(true)
 bool(true)

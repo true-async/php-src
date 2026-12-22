@@ -1493,7 +1493,13 @@ PHP_FUNCTION(stream_filter_remove)
 		RETURN_FALSE;
 	}
 
-	chain->applying--;
+	/* The flush has called the filter with $closing set, and that call may have
+	 * suspended: another Fiber or coroutine is inside the chain. */
+	if (--chain->applying > 0) {
+		php_stream_buffer_lock_release(lock);
+		php_error_docref(NULL, E_WARNING, "Cannot remove filter while it is being applied");
+		RETURN_FALSE;
+	}
 
 	if (flushed == FAILURE) {
 		php_stream_buffer_lock_release(lock);

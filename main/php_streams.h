@@ -230,9 +230,10 @@ struct _php_stream  {
 
 	uint32_t flags;	/* PHP_STREAM_FLAG_XXX */
 
-	/* Userland calls running on the stream: user filter callbacks and methods of
-	 * a userspace wrapper. fclose() is refused meanwhile. Counted, as calls of
-	 * several Fibers or coroutines overlap and end in any order. */
+	/* Userland calls running on the stream: user filter callbacks and read, write,
+	 * flush, seek and cast of a userspace wrapper. fclose() is refused meanwhile.
+	 * Counted, as calls of several Fibers or coroutines overlap and end in any
+	 * order. */
 	uint32_t user_calls;
 
 	zend_resource *res;		/* used for auto-cleanup */
