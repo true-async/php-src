@@ -563,6 +563,13 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	if (dup_fd >= 0) {
 		self->fd = dup_fd;
 		php_stdiop_init_async_io(self, mode);
+
+		if (self->async_io == NULL) {
+			/* No reactor took the copy, and pclose() waits for a child that may
+			 * read until its last writer is gone. */
+			close(dup_fd);
+			self->fd = fileno(file);
+		}
 	}
 
 	return stream;
