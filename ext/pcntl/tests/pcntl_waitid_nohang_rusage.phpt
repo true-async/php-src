@@ -23,7 +23,7 @@ if ($pid === 0) {
 }
 
 var_dump(pcntl_waitid(P_PID, $pid, $siginfo, WEXITED | WNOHANG, $rusage));
-var_dump($siginfo['pid'] ?? 0);
+var_dump($siginfo['pid'], $siginfo['signo']);
 
 posix_kill($pid, SIGKILL);
 var_dump(pcntl_waitid(P_PID, $pid, $siginfo, WEXITED, $rusage));
@@ -31,6 +31,7 @@ var_dump($siginfo['pid'] === $pid);
 ?>
 --EXPECT--
 bool(true)
+int(0)
 int(0)
 bool(true)
 bool(true)
