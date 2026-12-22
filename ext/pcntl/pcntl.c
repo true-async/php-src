@@ -208,6 +208,7 @@ PHP_RINIT_FUNCTION(pcntl)
 	PCNTL_G(head) = PCNTL_G(tail) = PCNTL_G(spares) = NULL;
 	PCNTL_G(async_signals) = 0;
 	PCNTL_G(last_error) = 0;
+	sigemptyset(&PCNTL_G(interrupting));
 	PCNTL_G(num_signals) = NSIG;
 #ifdef SIGRTMAX
 	/* At least FreeBSD reports an incorrect NSIG that does not include realtime signals.
@@ -363,12 +364,273 @@ PHP_FUNCTION(pcntl_alarm)
 		PHP_RUSAGE_COMMON(from, to); \
 	}
 
+/* A parked wait is retried at this interval even when no event wakes it: the reactor
+ * does not learn that a signal handler has run, and SIGCHLD may be blocked, ignored, owned by a
+ * PHP handler, delivered to another thread, or not sent at all. */
+#define PCNTL_ASYNC_POLL_NS (50 * 1000000)
+/* The shortest timer: the reactor handles the pending signals before it fires. */
+#define PCNTL_ASYNC_TURN_NS 1000000
+
+/* Whether a blocking wait may suspend the current coroutine instead of the thread. A pcntl
+ * signal handler may not: it runs with every signal masked, and fiber switches are blocked. */
+static bool pcntl_can_suspend(void)
+{
+	if (!ZEND_ASYNC_IS_ACTIVE || ZEND_ASYNC_IS_SCHEDULER_CONTEXT || zend_fiber_switch_blocked()) {
+		return false;
+	}
+
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	return coroutine != NULL && !ZEND_COROUTINE_IS_BAILOUT(coroutine) && !ZEND_COROUTINE_IS_FINISHED(coroutine);
+}
+
+/* Suspends the coroutine for timeout_ns, or until SIGCHLD when the reactor may watch for it.
+ * Returns false with an exception set when the coroutine was cancelled. */
+static bool pcntl_park(bool watch_sigchld, zend_ulong timeout_ns)
+{
+	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	ZEND_ASYNC_WAKER_NEW(coroutine);
+
+	/* The waker owns both events, so a bailout releases them with the coroutine. */
+	if (EXPECTED(EG(exception) == NULL)) {
+		zend_async_timer_event_t *timer = ZEND_ASYNC_NEW_TIMER_EVENT_NS(0, timeout_ns, false);
+
+		if (EXPECTED(timer != NULL)) {
+			zend_async_resume_when(coroutine, &timer->base, true, zend_async_waker_callback_resolve, NULL);
+		}
+	}
+
+	if (watch_sigchld && EXPECTED(EG(exception) == NULL)) {
+		zend_async_signal_event_t *sigchld = ZEND_ASYNC_NEW_SIGNAL_EVENT(SIGCHLD);
+
+		if (EXPECTED(sigchld != NULL)) {
+			zend_async_resume_when(coroutine, &sigchld->base, true, zend_async_waker_callback_resolve, NULL);
+		}
+	}
+
+	if (EXPECTED(EG(exception) == NULL)) {
+		ZEND_ASYNC_SUSPEND();
+	}
+
+	zend_async_waker_clean(coroutine);
+
+	return EG(exception) == NULL;
+}
+
+/* What a probe found. A probe repeats the caller's wait with WNOHANG. */
+typedef enum {
+	PCNTL_PROBE_NOTHING,
+	/* A child is there, but the reactor goes first, see pcntl_pick_child() */
+	PCNTL_PROBE_SOON,
+	/* The wait is over, with success or with an error in errno */
+	PCNTL_PROBE_DONE,
+} pcntl_probe_result;
+
+typedef pcntl_probe_result (*pcntl_probe_t)(void *arg);
+
+/* Whether the reactor may take SIGCHLD over for the time of a wait. Not from a PHP handler,
+ * which would get an empty siginfo; not when it is blocked: the reactor would not get it, and a
+ * change of the action drops a pending one that pcntl_sigwaitinfo() may wait for; and not when it
+ * is ignored: the kernel then reaps the children itself, and the wait ends with ECHILD after the
+ * last of them. */
+static bool pcntl_may_watch_sigchld(void)
+{
+	const zval *handler = zend_hash_index_find(&PCNTL_G(php_signal_table), SIGCHLD);
+	struct sigaction action;
+	sigset_t mask;
+
+	if (handler != NULL && Z_TYPE_P(handler) != IS_LONG) {
+		return false;
+	}
+
+	if (sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, SIGCHLD) == 1) {
+		return false;
+	}
+
+	/* php_signal4() sets SA_SIGINFO for SIG_IGN too, so the flag tells nothing. */
+	return sigaction(SIGCHLD, NULL, &action) == 0
+		&& !(action.sa_flags & SA_NOCLDWAIT)
+		&& action.sa_handler != SIG_IGN;
+}
+
+#if defined(HAVE_WAITID) && defined(HAVE_POSIX_IDTYPES) && defined(WNOWAIT)
+#define PCNTL_CAN_PICK_CHILD 1
+
+/* Looks for the child that a wait for any child of a group would take. exec() and proc_close() in
+ * other coroutines have children too, and exec() never returns when its child is taken. So a child
+ * is taken only if it is still there after the reactor had a turn to reap its own: the first
+ * probe that sees it returns PCNTL_PROBE_SOON, the next one PCNTL_PROBE_DONE with it in *seen, or
+ * with 0 there when the wait has failed. */
+static pcntl_probe_result pcntl_pick_child(idtype_t idtype, id_t id, int options, pid_t *seen)
+{
+	const pid_t previous = *seen;
+	siginfo_t siginfo;
+
+	memset(&siginfo, 0, sizeof(siginfo));
+	*seen = 0;
+
+	if (waitid(idtype, id, &siginfo, options | WNOHANG | WNOWAIT) != 0) {
+		return PCNTL_PROBE_DONE;
+	}
+
+	if (siginfo.si_pid == 0) {
+		return PCNTL_PROBE_NOTHING;
+	}
+
+	*seen = siginfo.si_pid;
+	return siginfo.si_pid == previous ? PCNTL_PROBE_DONE : PCNTL_PROBE_SOON;
+}
+#endif
+
+/* Waits for a child in the current coroutine only. Returns false with an exception set when the
+ * coroutine was cancelled; the children are left as they are. *interrupted is set, with EINTR
+ * in errno, when a handler installed without restart_syscalls ran before the wait was over: it
+ * would have ended the system call too. */
+static bool pcntl_wait_async(pcntl_probe_t probe, void *arg, bool *interrupted)
+{
+	const uint32_t interrupts = PCNTL_G(interrupts);
+
+	*interrupted = false;
+
+	while (true) {
+		const pcntl_probe_result found = probe(arg);
+		bool parked;
+
+		if (found == PCNTL_PROBE_DONE) {
+			return true;
+		}
+
+		if (found == PCNTL_PROBE_SOON) {
+			parked = pcntl_park(false, PCNTL_ASYNC_TURN_NS);
+		} else if (PCNTL_G(interrupts) != interrupts) {
+			*interrupted = true;
+			errno = EINTR;
+			return true;
+		} else {
+			parked = pcntl_park(pcntl_may_watch_sigchld(), PCNTL_ASYNC_POLL_NS);
+		}
+
+		if (UNEXPECTED(!parked)) {
+			return false;
+		}
+	}
+}
+
+typedef struct {
+	pid_t pid;
+	int status;
+	int options;
+#if defined(HAVE_WAIT4) || defined(HAVE_WAIT3)
+	/* NULL: not requested */
+	struct rusage *rusage;
+#endif
+	/* The child that the last probe saw, see pcntl_pick_child() */
+	pid_t seen;
+	pid_t result;
+} pcntl_waitpid_args;
+
+static pid_t pcntl_waitpid_call(pcntl_waitpid_args *args, pid_t pid, int options)
+{
+#if defined(HAVE_WAIT4)
+	if (args->rusage != NULL) {
+		return wait4(pid, &args->status, options, args->rusage);
+	}
+#elif defined(HAVE_WAIT3)
+	if (args->rusage != NULL) {
+		return wait3(&args->status, options, args->rusage);
+	}
+#endif
+	return waitpid(pid, &args->status, options);
+}
+
+#ifdef PCNTL_CAN_PICK_CHILD
+/* Whether the wait is for any child of a group and waitid() can look for it first. */
+static bool pcntl_waitpid_picks(const pcntl_waitpid_args *args)
+{
+	int known = WUNTRACED;
+
+#ifdef WCONTINUED
+	known |= WCONTINUED;
+#endif
+#ifdef __WCLONE
+	known |= __WCLONE | __WALL | __WNOTHREAD;
+#endif
+#if !defined(HAVE_WAIT4) && defined(HAVE_WAIT3)
+	/* wait3() takes any child */
+	if (args->rusage != NULL) {
+		return false;
+	}
+#endif
+
+	/* waitpid() reports an unknown option. The lowest pid has no positive counterpart. */
+	return args->pid <= 0 && args->pid >= -INT_MAX && (args->options & ~known) == 0;
+}
+#endif
+
+static pcntl_probe_result pcntl_waitpid_probe(void *arg)
+{
+	pcntl_waitpid_args *args = arg;
+	pid_t pid = args->pid;
+
+#ifdef PCNTL_CAN_PICK_CHILD
+	if (pcntl_waitpid_picks(args)) {
+		const idtype_t idtype = pid == -1 ? P_ALL : P_PGID;
+		const id_t id = pid == -1 ? 0 : (id_t) (pid == 0 ? getpgrp() : -pid);
+		int options = (args->options & ~WUNTRACED) | WEXITED;
+
+		if (args->options & WUNTRACED) {
+			options |= WSTOPPED;
+		}
+
+		const pcntl_probe_result found = pcntl_pick_child(idtype, id, options, &args->seen);
+
+		if (found != PCNTL_PROBE_DONE) {
+			return found;
+		}
+
+		if (args->seen != 0) {
+			pid = args->seen;
+		}
+	}
+#endif
+
+	args->result = pcntl_waitpid_call(args, pid, args->options | WNOHANG);
+
+	/* Another thread was faster to take the child that was picked. */
+	if (pid != args->pid && args->result == -1 && errno == ECHILD) {
+		args->result = 0;
+	}
+
+	return args->result != 0 ? PCNTL_PROBE_DONE : PCNTL_PROBE_NOTHING;
+}
+
+/* Returns false with an exception set when the waiting coroutine was cancelled. */
+static bool pcntl_waitpid_run(pcntl_waitpid_args *args)
+{
+	if ((args->options & WNOHANG) || !pcntl_can_suspend()) {
+		args->result = pcntl_waitpid_call(args, args->pid, args->options);
+		return true;
+	}
+
+	bool interrupted;
+
+	if (UNEXPECTED(!pcntl_wait_async(pcntl_waitpid_probe, args, &interrupted))) {
+		return false;
+	}
+
+	if (interrupted) {
+		args->result = -1;
+	}
+
+	return true;
+}
+
 /* {{{ Waits on or returns the status of a forked child as defined by the waitpid() system call */
 PHP_FUNCTION(pcntl_waitpid)
 {
 	zend_long pid, options = 0;
 	zval *z_status = NULL, *z_rusage = NULL;
-	int status;
 	pid_t child_id;
 #ifdef HAVE_WAIT4
 	struct rusage rusage;
@@ -382,41 +644,134 @@ PHP_FUNCTION(pcntl_waitpid)
 		Z_PARAM_ZVAL(z_rusage)
 	ZEND_PARSE_PARAMETERS_END();
 
-	status = zval_get_long(z_status);
+	pcntl_waitpid_args args = {
+		.pid = (pid_t) pid,
+		.status = zval_get_long(z_status),
+		.options = (int) options,
+	};
 
 #ifdef HAVE_WAIT4
 	if (z_rusage) {
-		z_rusage = zend_try_array_init(z_rusage);
-		if (!z_rusage) {
+		if (!zend_try_array_init(z_rusage)) {
 			RETURN_THROWS();
 		}
 
 		memset(&rusage, 0, sizeof(struct rusage));
-		child_id = wait4((pid_t) pid, &status, options, &rusage);
-	} else {
-		child_id = waitpid((pid_t) pid, &status, options);
+		args.rusage = &rusage;
 	}
-#else
-	child_id = waitpid((pid_t) pid, &status, options);
 #endif
+
+	if (UNEXPECTED(!pcntl_waitpid_run(&args))) {
+		RETURN_THROWS();
+	}
+
+	child_id = args.result;
 
 	if (child_id < 0) {
 		PCNTL_G(last_error) = errno;
 	}
 
 #ifdef HAVE_WAIT4
-	if (child_id > 0) {
-		PHP_RUSAGE_TO_ARRAY(rusage, z_rusage);
+	if (child_id > 0 && z_rusage) {
+		/* Again: another coroutine may have changed the variable during the wait. */
+		z_rusage = zend_try_array_init(z_rusage);
+		if (z_rusage) {
+			PHP_RUSAGE_TO_ARRAY(rusage, z_rusage);
+		}
 	}
 #endif
 
-	ZEND_TRY_ASSIGN_REF_LONG(z_status, status);
+	ZEND_TRY_ASSIGN_REF_LONG(z_status, args.status);
 
 	RETURN_LONG((zend_long) child_id);
 }
 /* }}} */
 
 #if defined (HAVE_WAITID) && defined (HAVE_POSIX_IDTYPES) && defined (HAVE_DECL_WEXITED) && HAVE_DECL_WEXITED == 1
+typedef struct {
+	idtype_t idtype;
+	id_t id;
+	int options;
+	siginfo_t siginfo;
+#if defined(HAVE_WAIT6) || defined(HAVE_LINUX_RAW_SYSCALL_WAITID)
+	bool want_rusage;
+	struct rusage rusage;
+#endif
+	/* The child that the last probe saw, see pcntl_pick_child() */
+	pid_t seen;
+	int result;
+} pcntl_waitid_args;
+
+static int pcntl_waitid_call(pcntl_waitid_args *args, idtype_t idtype, id_t id, int options)
+{
+	/* si_pid tells a probe whether there was anything to report */
+	memset(&args->siginfo, 0, sizeof(siginfo_t));
+
+#if defined(HAVE_WAIT6) || defined(HAVE_LINUX_RAW_SYSCALL_WAITID)
+	if (args->want_rusage) {
+# if defined(HAVE_WAIT6) /* FreeBSD */
+		int status;
+		struct __wrusage wrusage;
+		memset(&wrusage, 0, sizeof(struct __wrusage));
+		pid_t pid = wait6(idtype, id, &status, options, &wrusage, &args->siginfo);
+		memcpy(&args->rusage, &wrusage.wru_self, sizeof(struct rusage));
+		return pid > 0 ? 0 : pid;
+# else /* Linux */
+		return syscall(SYS_waitid, idtype, id, &args->siginfo, options, &args->rusage);
+# endif
+	}
+#endif
+	/* POSIX */
+	return waitid(idtype, id, &args->siginfo, options);
+}
+
+/* Whether the ids name one process, which the caller then means whoever else waits for it. */
+static bool pcntl_waitid_is_single(idtype_t idtype)
+{
+#ifdef HAVE_LINUX_IDTYPES
+	if (idtype == P_PIDFD) {
+		return true;
+	}
+#endif
+	return idtype == P_PID;
+}
+
+static pcntl_probe_result pcntl_waitid_probe(void *arg)
+{
+	pcntl_waitid_args *args = arg;
+	idtype_t idtype = args->idtype;
+	id_t id = args->id;
+
+#ifdef PCNTL_CAN_PICK_CHILD
+	/* With WNOWAIT the child stays for its owner. */
+	const bool picks = !pcntl_waitid_is_single(idtype) && !(args->options & WNOWAIT);
+
+	if (picks) {
+		const pcntl_probe_result found = pcntl_pick_child(idtype, id, args->options, &args->seen);
+
+		if (found != PCNTL_PROBE_DONE) {
+			return found;
+		}
+
+		if (args->seen != 0) {
+			idtype = P_PID;
+			id = (id_t) args->seen;
+		}
+	}
+#endif
+
+	args->result = pcntl_waitid_call(args, idtype, id, args->options | WNOHANG);
+
+#ifdef PCNTL_CAN_PICK_CHILD
+	/* Another thread was faster to take the child that was picked. */
+	if (picks && args->seen != 0 && args->result == -1 && errno == ECHILD) {
+		return PCNTL_PROBE_NOTHING;
+	}
+#endif
+
+	return args->result != 0 || args->siginfo.si_pid != 0 ? PCNTL_PROBE_DONE : PCNTL_PROBE_NOTHING;
+}
+
 PHP_FUNCTION(pcntl_waitid)
 {
 	zend_long idtype = P_ALL;
@@ -425,9 +780,6 @@ PHP_FUNCTION(pcntl_waitid)
 	zval *user_siginfo = NULL;
 	zend_long options = WEXITED;
 	zval *z_rusage = NULL;
-
-	siginfo_t siginfo;
-	int status;
 
 	ZEND_PARSE_PARAMETERS_START(0, 5)
 		Z_PARAM_OPTIONAL
@@ -438,42 +790,54 @@ PHP_FUNCTION(pcntl_waitid)
 		Z_PARAM_ZVAL(z_rusage)
 	ZEND_PARSE_PARAMETERS_END();
 
-	errno = 0;
-	memset(&siginfo, 0, sizeof(siginfo_t));
+	pcntl_waitid_args args = {
+		.idtype = (idtype_t) idtype,
+		.id = (id_t) id,
+		.options = (int) options,
+	};
 
 #if defined(HAVE_WAIT6) || defined(HAVE_LINUX_RAW_SYSCALL_WAITID)
 	if (z_rusage) {
-		z_rusage = zend_try_array_init(z_rusage);
-		if (!z_rusage) {
+		if (!zend_try_array_init(z_rusage)) {
 			RETURN_THROWS();
 		}
-		struct rusage rusage;
-# if defined(HAVE_WAIT6) /* FreeBSD */
-		struct __wrusage wrusage;
-		memset(&wrusage, 0, sizeof(struct __wrusage));
-		pid_t pid = wait6((idtype_t) idtype, (id_t) id, &status, (int) options, &wrusage, &siginfo);
-		status = pid > 0 ? 0 : pid;
-		memcpy(&rusage, &wrusage.wru_self, sizeof(struct rusage));
-# else /* Linux */
-		memset(&rusage, 0, sizeof(struct rusage));
-		status = syscall(SYS_waitid, (idtype_t) idtype, (id_t) id, &siginfo, (int) options, &rusage);
-# endif
-		if (status == 0) {
-			PHP_RUSAGE_TO_ARRAY(rusage, z_rusage);
-		}
-	} else { /* POSIX */
-		status = waitid((idtype_t) idtype, (id_t) id, &siginfo, (int) options);
+
+		args.want_rusage = true;
 	}
-#else /* POSIX */
-	status = waitid((idtype_t) idtype, (id_t) id, &siginfo, (int) options);
 #endif
 
-	if (status == -1) {
+	errno = 0;
+
+	if ((args.options & WNOHANG) || !pcntl_can_suspend()) {
+		args.result = pcntl_waitid_call(&args, args.idtype, args.id, args.options);
+	} else {
+		bool interrupted;
+
+		if (UNEXPECTED(!pcntl_wait_async(pcntl_waitid_probe, &args, &interrupted))) {
+			RETURN_THROWS();
+		}
+
+		if (interrupted) {
+			args.result = -1;
+		}
+	}
+
+#if defined(HAVE_WAIT6) || defined(HAVE_LINUX_RAW_SYSCALL_WAITID)
+	if (args.result == 0 && z_rusage) {
+		/* Again: another coroutine may have changed the variable during the wait. */
+		z_rusage = zend_try_array_init(z_rusage);
+		if (z_rusage) {
+			PHP_RUSAGE_TO_ARRAY(args.rusage, z_rusage);
+		}
+	}
+#endif
+
+	if (args.result == -1) {
 		PCNTL_G(last_error) = errno;
 		RETURN_FALSE;
 	}
 
-	pcntl_siginfo_to_zval(SIGCHLD, &siginfo, user_siginfo);
+	pcntl_siginfo_to_zval(SIGCHLD, &args.siginfo, user_siginfo);
 
 	RETURN_TRUE;
 }
@@ -484,7 +848,6 @@ PHP_FUNCTION(pcntl_wait)
 {
 	zend_long options = 0;
 	zval *z_status = NULL, *z_rusage = NULL;
-	int status;
 	pid_t child_id;
 #ifdef HAVE_WAIT3
 	struct rusage rusage;
@@ -497,35 +860,47 @@ PHP_FUNCTION(pcntl_wait)
 		Z_PARAM_ZVAL(z_rusage)
 	ZEND_PARSE_PARAMETERS_END();
 
-	status = zval_get_long(z_status);
+	/* wait() and wait3() are waitpid() and wait4() for any child */
+	pcntl_waitpid_args args = {
+		.pid = -1,
+		.status = zval_get_long(z_status),
+#ifdef HAVE_WAIT3
+		.options = (int) options,
+#endif
+	};
+
 #ifdef HAVE_WAIT3
 	if (z_rusage) {
-		z_rusage = zend_try_array_init(z_rusage);
-		if (!z_rusage) {
+		if (!zend_try_array_init(z_rusage)) {
 			RETURN_THROWS();
 		}
 
 		memset(&rusage, 0, sizeof(struct rusage));
-		child_id = wait3(&status, options, &rusage);
-	} else if (options) {
-		child_id = wait3(&status, options, NULL);
-	} else {
-		child_id = wait(&status);
+		args.rusage = &rusage;
 	}
-#else
-	child_id = wait(&status);
 #endif
+
+	if (UNEXPECTED(!pcntl_waitpid_run(&args))) {
+		RETURN_THROWS();
+	}
+
+	child_id = args.result;
+
 	if (child_id < 0) {
 		PCNTL_G(last_error) = errno;
 	}
 
 #ifdef HAVE_WAIT3
-	if (child_id > 0) {
-		PHP_RUSAGE_TO_ARRAY(rusage, z_rusage);
+	if (child_id > 0 && z_rusage) {
+		/* Again: another coroutine may have changed the variable during the wait. */
+		z_rusage = zend_try_array_init(z_rusage);
+		if (z_rusage) {
+			PHP_RUSAGE_TO_ARRAY(rusage, z_rusage);
+		}
 	}
 #endif
 
-	ZEND_TRY_ASSIGN_REF_LONG(z_status, status);
+	ZEND_TRY_ASSIGN_REF_LONG(z_status, args.status);
 
 	RETURN_LONG((zend_long) child_id);
 }
@@ -867,6 +1242,13 @@ PHP_FUNCTION(pcntl_signal)
 		}
 		zend_hash_index_update(&PCNTL_G(php_signal_table), signo, handle);
 		RETURN_TRUE;
+	}
+
+	/* Before the handler can run */
+	if (restart_syscalls) {
+		sigdelset(&PCNTL_G(interrupting), (int) signo);
+	} else {
+		sigaddset(&PCNTL_G(interrupting), (int) signo);
 	}
 
 	/* Register with the OS first so that on failure we don't record a handler that was never installed */
@@ -1344,6 +1726,10 @@ PHP_FUNCTION(pcntl_strerror)
 /* Our custom signal handler that calls the appropriate php_function */
 static void pcntl_signal_handler(int signo, siginfo_t *siginfo, void *context)
 {
+	if (sigismember(&PCNTL_G(interrupting), signo) == 1) {
+		PCNTL_G(interrupts)++;
+	}
+
 	struct php_pcntl_pending_signal *psig = PCNTL_G(spares);
 	if (!psig) {
 		/* oops, too many signals for us to track, so we'll forget about this one */
