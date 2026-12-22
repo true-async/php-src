@@ -33,6 +33,7 @@
 #include "zend_exceptions.h"
 #include "zend_fibers.h"
 #include "zend_async_API.h"
+#include "main/php_network.h"
 #include "main/php_main.h"
 
 #if defined(HAVE_GETPRIORITY) || defined(HAVE_SETPRIORITY) || defined(HAVE_WAIT3)
@@ -364,12 +365,13 @@ PHP_FUNCTION(pcntl_alarm)
 		PHP_RUSAGE_COMMON(from, to); \
 	}
 
-/* A parked wait is retried at this interval even when no event wakes it: the reactor
- * does not learn that a signal handler has run, and SIGCHLD may be blocked, ignored, owned by a
- * PHP handler, delivered to another thread, or not sent at all. */
+/* A parked wait is retried at this interval even when no event wakes it: the reactor does not learn
+ * that a signal handler has run. Without a pidfd the retries begin at 1 ms and slow down to it. */
 #define PCNTL_ASYNC_POLL_NS (50 * 1000000)
-/* The shortest timer: the reactor handles the pending signals before it fires. */
+/* A turn of the reactor: it handles the pidfds that are ready before a timer fires. Where there are
+ * none, it checks its children every 10 ms. */
 #define PCNTL_ASYNC_TURN_NS 1000000
+#define PCNTL_ASYNC_TURN_NO_PIDFD_NS (25 * 1000000)
 
 /* Whether a blocking wait may suspend the current coroutine instead of the thread. A pcntl
  * signal handler may not: it runs with every signal masked, and fiber switches are blocked. */
@@ -384,9 +386,20 @@ static bool pcntl_can_suspend(void)
 	return coroutine != NULL && !ZEND_COROUTINE_IS_BAILOUT(coroutine) && !ZEND_COROUTINE_IS_FINISHED(coroutine);
 }
 
-/* Suspends the coroutine for timeout_ns, or until SIGCHLD when the reactor may watch for it.
+/* A descriptor that becomes readable when the process exits, whatever happens to SIGCHLD. Returns
+ * -1 where there is none: before Linux 5.3, on other systems, or when a container forbids it. */
+static int pcntl_open_pidfd(pid_t pid)
+{
+#ifdef HAVE_LINUX_RAW_SYSCALL_PIDFD_OPEN
+	return (int) syscall(SYS_pidfd_open, pid, 0);
+#else
+	return -1;
+#endif
+}
+
+/* Suspends the coroutine for timeout_ns, or until pidfd, unless it is -1, reports the exit.
  * Returns false with an exception set when the coroutine was cancelled. */
-static bool pcntl_park(bool watch_sigchld, zend_ulong timeout_ns)
+static bool pcntl_park(int pidfd, zend_ulong timeout_ns)
 {
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
@@ -401,11 +414,11 @@ static bool pcntl_park(bool watch_sigchld, zend_ulong timeout_ns)
 		}
 	}
 
-	if (watch_sigchld && EXPECTED(EG(exception) == NULL)) {
-		zend_async_signal_event_t *sigchld = ZEND_ASYNC_NEW_SIGNAL_EVENT(SIGCHLD);
+	if (pidfd != -1 && EXPECTED(EG(exception) == NULL)) {
+		zend_async_poll_event_t *exited = ZEND_ASYNC_NEW_POLL_EVENT(pidfd, 0, ASYNC_READABLE);
 
-		if (EXPECTED(sigchld != NULL)) {
-			zend_async_resume_when(coroutine, &sigchld->base, true, zend_async_waker_callback_resolve, NULL);
+		if (EXPECTED(exited != NULL)) {
+			zend_async_resume_when(coroutine, &exited->base, true, zend_async_waker_callback_resolve, NULL);
 		}
 	}
 
@@ -428,31 +441,6 @@ typedef enum {
 } pcntl_probe_result;
 
 typedef pcntl_probe_result (*pcntl_probe_t)(void *arg);
-
-/* Whether the reactor may take SIGCHLD over for the time of a wait. Not from a PHP handler,
- * which would get an empty siginfo; not when it is blocked: the reactor would not get it, and a
- * change of the action drops a pending one that pcntl_sigwaitinfo() may wait for; and not when it
- * is ignored: the kernel then reaps the children itself, and the wait ends with ECHILD after the
- * last of them. */
-static bool pcntl_may_watch_sigchld(void)
-{
-	const zval *handler = zend_hash_index_find(&PCNTL_G(php_signal_table), SIGCHLD);
-	struct sigaction action;
-	sigset_t mask;
-
-	if (handler != NULL && Z_TYPE_P(handler) != IS_LONG) {
-		return false;
-	}
-
-	if (sigprocmask(SIG_SETMASK, NULL, &mask) != 0 || sigismember(&mask, SIGCHLD) == 1) {
-		return false;
-	}
-
-	/* php_signal4() sets SA_SIGINFO for SIG_IGN too, so the flag tells nothing. */
-	return sigaction(SIGCHLD, NULL, &action) == 0
-		&& !(action.sa_flags & SA_NOCLDWAIT)
-		&& action.sa_handler != SIG_IGN;
-}
 
 #if defined(HAVE_WAITID) && defined(HAVE_POSIX_IDTYPES) && defined(WNOWAIT)
 #define PCNTL_CAN_PICK_CHILD 1
@@ -483,38 +471,72 @@ static pcntl_probe_result pcntl_pick_child(idtype_t idtype, id_t id, int options
 }
 #endif
 
-/* Waits for a child in the current coroutine only. Returns false with an exception set when the
- * coroutine was cancelled; the children are left as they are. *interrupted is set, with EINTR
- * in errno, when a handler installed without restart_syscalls ran before the wait was over: it
- * would have ended the system call too. */
-static bool pcntl_wait_async(pcntl_probe_t probe, void *arg, bool *interrupted)
+/* Waits for a child in the current coroutine only. pid is the only process that can end the wait, or
+ * 0. Returns false with an exception set when the coroutine was cancelled; the children are left as
+ * they are. *interrupted is set, with EINTR in errno, when a handler installed without
+ * restart_syscalls ran before the wait was over: it would have ended the system call too. */
+static bool pcntl_wait_async(pcntl_probe_t probe, void *arg, pid_t pid, bool *interrupted)
 {
 	const uint32_t interrupts = PCNTL_G(interrupts);
+	zend_ulong delay_ns = PCNTL_ASYNC_TURN_NS;
+	int pidfd = -1;
+	bool parked = true;
 
 	*interrupted = false;
 
 	while (true) {
 		const pcntl_probe_result found = probe(arg);
-		bool parked;
 
 		if (found == PCNTL_PROBE_DONE) {
-			return true;
+			break;
 		}
 
 		if (found == PCNTL_PROBE_SOON) {
-			parked = pcntl_park(false, PCNTL_ASYNC_TURN_NS);
+			const int self = pcntl_open_pidfd(getpid());
+
+			if (self != -1) {
+				close(self);
+			}
+
+			parked = pcntl_park(-1, self != -1 ? PCNTL_ASYNC_TURN_NS : PCNTL_ASYNC_TURN_NO_PIDFD_NS);
 		} else if (PCNTL_G(interrupts) != interrupts) {
 			*interrupted = true;
-			errno = EINTR;
-			return true;
+			break;
 		} else {
-			parked = pcntl_park(pcntl_may_watch_sigchld(), PCNTL_ASYNC_POLL_NS);
+			/* The child was there when the first probe looked, so the pid is still its own. */
+			if (pid > 0) {
+				pidfd = pcntl_open_pidfd(pid);
+				pid = 0;
+			}
+
+			/* The process has exited but the wait does not report it: a debugger holds it, or the
+			 * options ask for stops only. The descriptor would wake the coroutine without end. */
+			if (pidfd != -1 && php_pollfd_for_ms(pidfd, POLLIN, 0) > 0) {
+				close(pidfd);
+				pidfd = -1;
+			}
+
+			parked = pcntl_park(pidfd, pidfd != -1 ? PCNTL_ASYNC_POLL_NS : delay_ns);
+			delay_ns = MIN(delay_ns * 2, PCNTL_ASYNC_POLL_NS);
 		}
 
 		if (UNEXPECTED(!parked)) {
-			return false;
+			break;
 		}
 	}
+
+	if (pidfd != -1) {
+		const int saved_errno = errno;
+
+		close(pidfd);
+		errno = saved_errno;
+	}
+
+	if (*interrupted) {
+		errno = EINTR;
+	}
+
+	return parked;
 }
 
 typedef struct {
@@ -615,7 +637,7 @@ static bool pcntl_waitpid_run(pcntl_waitpid_args *args)
 
 	bool interrupted;
 
-	if (UNEXPECTED(!pcntl_wait_async(pcntl_waitpid_probe, args, &interrupted))) {
+	if (UNEXPECTED(!pcntl_wait_async(pcntl_waitpid_probe, args, args->pid, &interrupted))) {
 		return false;
 	}
 
@@ -813,7 +835,9 @@ PHP_FUNCTION(pcntl_waitid)
 	} else {
 		bool interrupted;
 
-		if (UNEXPECTED(!pcntl_wait_async(pcntl_waitid_probe, &args, &interrupted))) {
+		const pid_t pid = args.idtype == P_PID ? (pid_t) args.id : 0;
+
+		if (UNEXPECTED(!pcntl_wait_async(pcntl_waitid_probe, &args, pid, &interrupted))) {
 			RETURN_THROWS();
 		}
 
