@@ -2069,7 +2069,8 @@ typedef void (*zend_thread_pool_retire_t)(zend_async_thread_pool_t *pool, void *
  * means that the wait was given up: old workers may run on after the return.
  *
  * Queued tasks of submit_internal() are never handed to the new cohort. After a
- * normal return the old one has run them, or they are rejected. After an exception
+ * normal return the old one has run them, or they are rejected; not so when the pool
+ * was closed before the call, which then returns at once. After an exception
  * that followed `retire` it may still run them, and when it ends early they never
  * complete: the caller must keep their ctx for as long as the pool lives. */
 typedef void (*zend_thread_pool_reload_ex_t)(
