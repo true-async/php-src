@@ -70,7 +70,10 @@ struct curl_async_multi_event_s {
 	HashTable poll_list;
 	php_curlm *curl_m;
 	zend_async_timer_event_t *timer;
+	/* Transfers still running when libcurl was last driven. */
 	int last_running_handles;
+	/* A transfer ended and curl_multi_exec() has not reported it yet: a select must not wait. */
+	bool transfers_done;
 };
 
 typedef struct curl_async_multi_event_s curl_async_multi_event_t;
@@ -811,6 +814,7 @@ static curl_async_multi_event_t * curl_async_multi_event_ctor(php_curlm * curl_m
 	curl_event->base.dispose = curl_async_multi_event_dtor;
 	curl_event->base.info = curl_async_multi_event_info;
 	curl_event->curl_m = curl_m;
+	curl_event->last_running_handles = (int) zend_llist_count(&curl_m->easyh);
 
 	zend_hash_init(&curl_event->poll_list, 4, NULL, NULL, false);
 
@@ -878,6 +882,25 @@ static bool curl_async_multi_event_dtor(zend_async_event_t *event)
 	return true;
 }
 
+/**
+ * @brief Take the running count of a drive of the multi handle.
+ *
+ * Wakes the waiting coroutines only when a transfer has ended. This avoids
+ * unnecessary fiber switches on intermediate I/O events, especially with
+ * HTTP/2 multiplexing where many events share one connection.
+ */
+static void curl_async_multi_update_running(curl_async_multi_event_t *async_event, const int running_handles)
+{
+	const bool transfer_ended = running_handles < async_event->last_running_handles;
+
+	async_event->last_running_handles = running_handles;
+
+	if (transfer_ended) {
+		async_event->transfers_done = true;
+		ZEND_ASYNC_CALLBACKS_NOTIFY(&async_event->base, NULL, NULL);
+	}
+}
+
 static void multi_timer_callback(
 	zend_async_event_t *event, zend_async_event_callback_t *callback, void * result, zend_object *exception
 )
@@ -895,10 +918,7 @@ static void multi_timer_callback(
 	curl_multi_perform(async_event_callback->curl_m_event->curl_m->multi, &running_handles);
 #endif
 
-	if (running_handles < async_event_callback->curl_m_event->last_running_handles) {
-		async_event_callback->curl_m_event->last_running_handles = running_handles;
-		ZEND_ASYNC_CALLBACKS_NOTIFY(&async_event_callback->curl_m_event->base, NULL, NULL);
-	}
+	curl_async_multi_update_running(async_event_callback->curl_m_event, running_handles);
 }
 
 static int multi_timer_cb(CURLM *multi, const long timeout_ms, void *user_p)
@@ -980,13 +1000,7 @@ static void curl_multi_poll_callback(
 		poll_callback->curl_m_event->curl_m->multi, socket_event->socket, action, &running_handles
 	);
 
-	/* Only wake the coroutine when a transfer completes (running_handles decreased).
-	 * This avoids unnecessary fiber switches on intermediate I/O events,
-	 * especially with HTTP/2 multiplexing where many events share one connection. */
-	if (running_handles < poll_callback->curl_m_event->last_running_handles) {
-		poll_callback->curl_m_event->last_running_handles = running_handles;
-		ZEND_ASYNC_CALLBACKS_NOTIFY(&poll_callback->curl_m_event->base, NULL, NULL);
-	}
+	curl_async_multi_update_running(poll_callback->curl_m_event, running_handles);
 }
 
 static int multi_socket_cb(CURL *curl, const curl_socket_t socket_fd, const int what, void *user_p, void *data)
@@ -1104,6 +1118,18 @@ void curl_async_dtor(php_curlm *multi_handle)
     }
 }
 
+void curl_async_multi_handle_added(php_curlm *mh)
+{
+	curl_async_multi_event_t *async_event = mh->async_event;
+
+	/* Not counting it would hide the end of another transfer behind this one. A
+	 * removal is not counted back: whether that handle was still running is not
+	 * known here, and the surplus costs one early return from the select. */
+	if (async_event != NULL) {
+		async_event->last_running_handles++;
+	}
+}
+
 CURLMcode curl_async_multi_perform(php_curlm * curl_m, int *running_handles)
 {
 	if (curl_m->async_event == NULL && false == curl_async_multi_event_init(curl_m)) {
@@ -1127,6 +1153,13 @@ CURLMcode curl_async_multi_perform(php_curlm * curl_m, int *running_handles)
 	 * (waiting for async IO completion). poll_list.nNumUsed misses paused
 	 * handles because curl removes their sockets from monitoring. */
 	*running_handles = running_handles_internal;
+
+	/* Other coroutines may wait on this handle; the caller learns it from the count. */
+	curl_async_multi_event_t *async_event = curl_m->async_event;
+	if (EXPECTED(async_event != NULL)) {
+		curl_async_multi_update_running(async_event, running_handles_internal);
+		async_event->transfers_done = false;
+	}
 
 	/* Re-throw pending callback exceptions from any easy handle.
 	 * In multi mode, exceptions from user callbacks (write/read/header)
@@ -1190,6 +1223,18 @@ CURLMcode curl_async_select(php_curlm * curl_m, int timeout_ms, int* numfds)
 		return CURLM_BAD_HANDLE;
 	}
 
+	/* Drive the transfers before subscribing: a notification that reached this
+	 * coroutine while it runs would leave it in the run queue. */
+	int running_handles = 0;
+	curl_multi_socket_action(multi_handle, CURL_SOCKET_TIMEOUT, 0, &running_handles);
+	curl_async_multi_update_running(async_event, running_handles);
+
+	/* Nothing would wake the coroutine for a transfer that has already ended. */
+	if (running_handles == 0 || async_event->transfers_done) {
+		*numfds = async_event->poll_list.nNumUsed;
+		return CURLM_OK;
+	}
+
 	zend_async_waker_new_with_timeout(coroutine, timeout_ms, NULL);
 
 	if (UNEXPECTED(EG(exception))) {
@@ -1208,11 +1253,6 @@ CURLMcode curl_async_select(php_curlm * curl_m, int timeout_ms, int* numfds)
 	if (UNEXPECTED(EG(exception))) {
 		goto finally;
 	}
-
-	// Initiate execution of the transfer
-	int running_handles = 0;
-	curl_multi_socket_action(multi_handle, CURL_SOCKET_TIMEOUT, 0, &running_handles);
-	async_event->last_running_handles = running_handles;
 
 	// Suspend coroutine until events are ready
 	if (!ZEND_ASYNC_SUSPEND()) {
@@ -1295,6 +1335,11 @@ static void curl_async_unpause_transfer(curl_async_event_t *curl_event)
 		if (UNEXPECTED(rc != CURLE_OK && running > 0)) {
 			SAVE_CURL_ERROR(curl_event->ch, (int) curl_event->done_result);
 			curl_multi_remove_handle(curl_event->mh->multi, curl_event->curl);
+			running--;
+		}
+
+		if (curl_event->mh->async_event != NULL) {
+			curl_async_multi_update_running(curl_event->mh->async_event, running);
 		}
 	}
 }
