@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.28.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.29.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 28
+#define ZEND_ASYNC_API_VERSION_MINOR 29
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -2047,12 +2047,34 @@ typedef zend_async_event_t *(*zend_thread_pool_submit_internal_t)(
  * started on a NEW task channel and the old cohort is retired by closing theirs
  * (workers leave the loop when receive() returns false), so reloaded code takes
  * effect without dropping the pool. Replacements are spawned as old workers
- * drain — ~N workers throughout, no 2N spike. Runs on the calling coroutine
+ * drain — at most N+1 workers, no 2N spike. With a bootloader, one fresh worker
+ * runs it before the old cohort is retired; if it fails, reload() throws and the
+ * old cohort stays. Runs on the calling coroutine
  * (it awaits the old cohort draining) and throws if called outside one.
  * Overlapping calls serialize and coalesce: callers queued behind an active
  * rotation are all satisfied by the single follow-up rotation that starts
  * after their entry. */
 typedef void (*zend_thread_pool_reload_t)(zend_async_thread_pool_t *pool);
+
+/* Tells the old cohort to finish. For a caller whose workers run a task that
+ * ends only on its own signal, such as a server loop. Called at most once per
+ * reload_ex(), on its coroutine; it may neither suspend nor throw. */
+typedef void (*zend_thread_pool_retire_t)(zend_async_thread_pool_t *pool, void *arg);
+
+/* reload(), with `retire` called when the wait for the old cohort begins: once the
+ * first new worker is through the bootloader, or at once in a pool without one.
+ * An exception before that call means that the old cohort was not told to leave.
+ * A normal return without it means that the pool was closed or that another
+ * reload, begun after this call, has replaced the workers. An exception after it
+ * means that the wait was given up: old workers may run on after the return.
+ *
+ * Queued tasks of submit_internal() are never handed to the new cohort. After a
+ * normal return the old one has run them, or they are rejected; not so when the pool
+ * was closed before the call, which then returns at once. After an exception
+ * that followed `retire` it may still run them, and when it ends early they never
+ * complete: the caller must keep their ctx for as long as the pool lives. */
+typedef void (*zend_thread_pool_reload_ex_t)(
+		zend_async_thread_pool_t *pool, zend_thread_pool_retire_t retire, void *arg);
 /**
  * zend_async_thread_pool_t — base structure for a thread pool.
  * Manages a fixed set of worker threads with atomic counters
@@ -2087,6 +2109,9 @@ struct _zend_async_thread_pool_s {
 	/* In-place rolling worker reload (blue-green). NULL on pools created by a
 	 * runtime older than ABI 0.22 — gate on the API version. */
 	zend_thread_pool_reload_t reload;
+
+	/* Since ABI 0.29; NULL when the provider was built without it. */
+	zend_thread_pool_reload_ex_t reload_ex;
 };
 
 /* Thread pool refcount helpers */
