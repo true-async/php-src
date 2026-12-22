@@ -191,18 +191,6 @@ struct _php_stream_wrapper	{
 
 #define PHP_STREAM_FLAG_NO_IO						0x400
 
-#define PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE		0x800
-#define PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE		0x1000
-
-/* Async: a userland call of the read or the write side is running - a user
- * filter callback or a userspace stream read/write - and fclose() is refused.
- * The two sides run at once, each under its own buffer lock, so each side keeps
- * its own bit. */
-#define PHP_STREAM_FLAG_IN_READ_USER_CALL			0x20000000
-#define PHP_STREAM_FLAG_IN_WRITE_USER_CALL			0x40000000
-#define PHP_STREAM_FLAG_IN_USER_CALL \
-	(PHP_STREAM_FLAG_IN_READ_USER_CALL | PHP_STREAM_FLAG_IN_WRITE_USER_CALL)
-
 #define PHP_STREAM_FLAG_WAS_WRITTEN					0x80000000
 
 struct _php_stream  {
@@ -241,6 +229,12 @@ struct _php_stream  {
 	char mode[16];			/* "rwb" etc. ala stdio */
 
 	uint32_t flags;	/* PHP_STREAM_FLAG_XXX */
+
+	/* Userland calls running on the stream: user filter callbacks and read, write,
+	 * flush, seek and cast of a userspace wrapper. fclose() is refused meanwhile.
+	 * Counted, as calls of several Fibers or coroutines overlap and end in any
+	 * order. */
+	uint32_t user_calls;
 
 	zend_resource *res;		/* used for auto-cleanup */
 	FILE *stdiocast;    /* cache this, otherwise we might leak! */
@@ -284,6 +278,10 @@ struct _php_stream  {
 #define PHP_STREAM_FCLOSE_FDOPEN	1
 #define PHP_STREAM_FCLOSE_FOPENCOOKIE 2
 
+/* Whether fclose() and pclose() must refuse the stream */
+#define PHP_STREAM_IS_FCLOSE_REFUSED(stream) \
+	(((stream)->flags & PHP_STREAM_FLAG_NO_FCLOSE) != 0 || (stream)->user_calls > 0)
+
 BEGIN_EXTERN_C()
 
 /* Async: serialises the buffered stream API - the read buffer, the position and
@@ -304,6 +302,13 @@ PHPAPI bool php_stream_buffer_lock_acquire(php_stream *stream, uint8_t side, php
 PHPAPI void php_stream_buffer_lock_release(php_stream_buffer_lock_t *lock);
 /* True once the stream behind the lock has been closed and freed. */
 PHPAPI bool php_stream_buffer_lock_is_closed(php_stream_buffer_lock_t *lock);
+
+/* Async: keeps the stream in memory across user code that may suspend, without
+ * excluding anyone. A close meanwhile closes the buffer lock and is finished by
+ * the last unpin, after which the stream may be gone. False: nothing here can
+ * suspend, and unpin() must not be called. */
+PHPAPI bool php_stream_pin(php_stream *stream);
+PHPAPI void php_stream_unpin(php_stream *stream);
 
 /* allocate a new stream for a particular ops */
 PHPAPI php_stream *_php_stream_alloc(const php_stream_ops *ops, void *abstract,
@@ -461,6 +466,12 @@ PHPAPI int php_stream_set_option(php_stream *stream, int option, int value, void
 #define php_stream_set_chunk_size(stream, size) php_stream_set_option((stream), PHP_STREAM_OPTION_SET_CHUNK_SIZE, (size), NULL)
 
 PHPAPI void php_stream_detach_async_io(void);
+
+/* Async: after a bailout that ended every flow of the script, drops the buffer
+ * locks and the pins its interrupted operations left on the open streams, which
+ * shutdown functions may still use. Does nothing without a bailout or while a
+ * scheduler is running. */
+PHPAPI void php_stream_forget_bailed_out_operations(void);
 
 END_EXTERN_C()
 
