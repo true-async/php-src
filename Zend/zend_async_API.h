@@ -2065,9 +2065,13 @@ typedef void (*zend_thread_pool_retire_t)(zend_async_thread_pool_t *pool, void *
  * first new worker is through the bootloader, or at once in a pool without one.
  * An exception before that call means that the old cohort was not told to leave.
  * A normal return without it means that the pool was closed or that another
- * reload, begun after this call, has replaced the workers. Queued tasks of
- * submit_internal() are never handed to the new cohort: the old one runs them,
- * or they are rejected before the return. */
+ * reload, begun after this call, has replaced the workers. An exception after it
+ * means that the wait was given up: old workers may run on after the return.
+ *
+ * Queued tasks of submit_internal() are never handed to the new cohort. After a
+ * normal return the old one has run them, or they are rejected. After an exception
+ * that followed `retire` it may still run them, and when it ends early they never
+ * complete: the caller must keep their ctx for as long as the pool lives. */
 typedef void (*zend_thread_pool_reload_ex_t)(
 		zend_async_thread_pool_t *pool, zend_thread_pool_retire_t retire, void *arg);
 /**
