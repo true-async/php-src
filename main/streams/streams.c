@@ -1200,8 +1200,7 @@ static zend_result stream_fill_read_buffer_locked(php_stream *stream, size_t siz
 			}
 
 			/* wind the handle... */
-			uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-			stream->flags |= PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
+			stream->readfilters.applying++;
 			for (filter = stream->readfilters.head; filter; filter = filter->next) {
 				status = filter->fops->filter(stream, filter, brig_inp, brig_outp, NULL, flags);
 
@@ -1232,8 +1231,7 @@ static zend_result stream_fill_read_buffer_locked(php_stream *stream, size_t siz
 				brig_outp = brig_swap;
 				memset(brig_outp, 0, sizeof(*brig_outp));
 			}
-			stream->flags &= ~PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-			stream->flags |= orig_no_remove;
+			stream->readfilters.applying--;
 
 			switch (status) {
 				case PSFS_PASS_ON:
@@ -2032,8 +2030,7 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		php_stream_bucket_append(&brig_in, bucket);
 	}
 
-	uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-	stream->flags |= PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	stream->writefilters.applying++;
 	for (php_stream_filter *filter = stream->writefilters.head; filter; filter = filter->next) {
 		/* for our return value, we are interested in the number of bytes consumed from
 		 * the first filter in the chain */
@@ -2059,10 +2056,9 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		memset(brig_outp, 0, sizeof(*brig_outp));
 	}
 
-	/* A close in the loop has closed the stream; its flags no longer matter. */
+	/* A close in the loop has closed the stream; its counters no longer matter. */
 	if (!stream_buffer_lock_closed(lock)) {
-		stream->flags &= ~PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-		stream->flags |= orig_no_remove;
+		stream->writefilters.applying--;
 	}
 
 	switch (status) {
@@ -2222,11 +2218,10 @@ static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter
 		bool is_start_seeking, zend_off_t offset, int whence, int chain_type,
 		php_stream_buffer_lock_t *lock)
 {
-	const uint32_t no_remove_flag = chain_type == PHP_STREAM_FILTER_READ ?
-			PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE : PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-	const uint32_t orig_no_remove = stream->flags & no_remove_flag;
+	php_stream_filter_chain *chain = chain_type == PHP_STREAM_FILTER_READ
+			? &stream->readfilters : &stream->writefilters;
 
-	stream->flags |= no_remove_flag;
+	chain->applying++;
 
 	while (filter) {
 		php_stream_filter_seekable_t seekable = (chain_type == PHP_STREAM_FILTER_READ) ?
@@ -2242,15 +2237,13 @@ static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter
 
 			if (result == FAILURE) {
 				php_error_docref(NULL, E_WARNING, "Stream filter seeking for %s failed", filter->fops->label);
-				stream->flags &= ~no_remove_flag;
-				stream->flags |= orig_no_remove;
+				chain->applying--;
 				return FAILURE;
 			}
 		}
 		filter = filter->next;
 	}
-	stream->flags &= ~no_remove_flag;
-	stream->flags |= orig_no_remove;
+	chain->applying--;
 	return SUCCESS;
 }
 

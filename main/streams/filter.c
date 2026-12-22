@@ -400,8 +400,7 @@ PHPAPI zend_result php_stream_filter_append_ex(php_stream_filter_chain *chain, p
 
 		bucket = php_stream_bucket_new(stream, (char*) stream->readbuf + stream->readpos, stream->writepos - stream->readpos, 0, 0);
 		php_stream_bucket_append(brig_inp, bucket);
-		uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-		stream->flags |= PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
+		chain->applying++;
 		status = filter->fops->filter(stream, filter, brig_inp, brig_outp, &consumed, PSFS_FLAG_NORMAL);
 
 		if (UNEXPECTED(php_stream_buffer_lock_is_closed(lock))) {
@@ -411,8 +410,7 @@ PHPAPI zend_result php_stream_filter_append_ex(php_stream_filter_chain *chain, p
 			return FAILURE;
 		}
 
-		stream->flags &= ~PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-		stream->flags |= orig_no_remove;
+		chain->applying--;
 
 		if (stream->readpos + consumed > (uint32_t)stream->writepos) {
 			/* No behaving filter should cause this. */
@@ -516,12 +514,9 @@ PHPAPI zend_result php_stream_filter_flush(php_stream_filter *filter, bool finis
 		return FAILURE;
 	}
 
-	/* Set after the acquire, which suspends: a waiter holding the flag would
-	 * refuse the removals of the coroutine that owns the side. */
-	const uint32_t no_remove_flag = chain == &stream->readfilters ?
-			PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE : PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-	const uint32_t orig_no_remove = stream->flags & no_remove_flag;
-	stream->flags |= no_remove_flag;
+	/* After the acquire, which suspends: a waiter counted already would refuse
+	 * the removals of the coroutine that owns the side. */
+	chain->applying++;
 
 	for(current = filter; current; current = current->next) {
 		php_stream_filter_status_t status;
@@ -536,15 +531,13 @@ PHPAPI zend_result php_stream_filter_flush(php_stream_filter *filter, bool finis
 		if (status == PSFS_FEED_ME) {
 			/* We've flushed the data far enough */
 			php_stream_filter_flush_drain(inp, outp);
-			stream->flags &= ~no_remove_flag;
-			stream->flags |= orig_no_remove;
+			chain->applying--;
 			php_stream_buffer_lock_release(lock);
 			return SUCCESS;
 		}
 		if (status == PSFS_ERR_FATAL) {
 			php_stream_filter_flush_drain(inp, outp);
-			stream->flags &= ~no_remove_flag;
-			stream->flags |= orig_no_remove;
+			chain->applying--;
 			php_stream_buffer_lock_release(lock);
 			return FAILURE;
 		}
@@ -558,8 +551,7 @@ PHPAPI zend_result php_stream_filter_flush(php_stream_filter *filter, bool finis
 
 		flags = PSFS_FLAG_NORMAL;
 	}
-	stream->flags &= ~no_remove_flag;
-	stream->flags |= orig_no_remove;
+	chain->applying--;
 
 	/* Last filter returned data via PSFS_PASS_ON
 		Do something with it */
