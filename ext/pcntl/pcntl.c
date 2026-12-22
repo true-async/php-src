@@ -737,6 +737,12 @@ static int pcntl_waitid_call(pcntl_waitid_args *args, idtype_t idtype, id_t id, 
 		memset(&wrusage, 0, sizeof(struct __wrusage));
 		pid_t pid = wait6(idtype, id, &status, options, &wrusage, &args->siginfo);
 		memcpy(&args->rusage, &wrusage.wru_self, sizeof(struct rusage));
+
+		/* The kernel fills siginfo in for a child that still runs, too. */
+		if (pid == 0) {
+			memset(&args->siginfo, 0, sizeof(siginfo_t));
+		}
+
 		return pid > 0 ? 0 : pid;
 # else /* Linux */
 		return syscall(SYS_waitid, idtype, id, &args->siginfo, options, &args->rusage);
