@@ -20,7 +20,7 @@
 #include <dmalloc.h>
 #endif
 
-#define PHP_API_VERSION 20261129
+#define PHP_API_VERSION 20261222
 #define YYDEBUG 0
 #define PHP_DEFAULT_CHARSET "UTF-8"
 

@@ -1481,17 +1481,16 @@ PHP_FUNCTION(stream_filter_remove)
 	}
 
 	/* The lock is recursive: a callback of the chain this coroutine is applying
-	 * gets here past it, and only the flag stops it. */
-	const uint32_t no_remove_flag = read_side
-			? PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE : PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	 * gets here past it, and only the counter stops it. */
+	php_stream_filter_chain *chain = filter->chain;
 
-	if (stream->flags & no_remove_flag) {
+	if (chain->applying > 0) {
 		php_stream_buffer_lock_release(lock);
 		php_error_docref(NULL, E_WARNING, "Cannot remove filter while it is being applied");
 		RETURN_FALSE;
 	}
 
-	stream->flags |= no_remove_flag;
+	chain->applying++;
 	const zend_result flushed = php_stream_filter_flush(filter, 1);
 
 	if (php_stream_buffer_lock_is_closed(lock)) {
@@ -1500,7 +1499,13 @@ PHP_FUNCTION(stream_filter_remove)
 		RETURN_FALSE;
 	}
 
-	stream->flags &= ~no_remove_flag;
+	/* The flush has called the filter with $closing set, and that call may have
+	 * suspended: another Fiber or coroutine is inside the chain. */
+	if (--chain->applying > 0) {
+		php_stream_buffer_lock_release(lock);
+		php_error_docref(NULL, E_WARNING, "Cannot remove filter while it is being applied");
+		RETURN_FALSE;
+	}
 
 	if (flushed == FAILURE) {
 		php_stream_buffer_lock_release(lock);

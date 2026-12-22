@@ -110,6 +110,10 @@ typedef struct _php_stream_filter_chain {
 	php_stream_filter *head, *tail;
 	zend_long num_filters;
 
+	/* Operations going through the chain; no filter may be removed meanwhile.
+	 * Counted, as operations of several Fibers or coroutines overlap. */
+	uint32_t applying;
+
 	/* Owning stream */
 	php_stream *stream;
 } php_stream_filter_chain;
