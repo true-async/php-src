@@ -783,7 +783,7 @@ PHPAPI PHP_FUNCTION(fclose)
 		PHP_Z_PARAM_STREAM(stream)
 	ZEND_PARSE_PARAMETERS_END();
 
-	if ((stream->flags & (PHP_STREAM_FLAG_NO_FCLOSE | PHP_STREAM_FLAG_IN_USER_CALL)) != 0) {
+	if (PHP_STREAM_IS_FCLOSE_REFUSED(stream)) {
 		php_error_docref(NULL, E_WARNING, "cannot close the provided stream, as it must not be manually closed");
 		RETURN_FALSE;
 	}
@@ -872,7 +872,7 @@ PHP_FUNCTION(pclose)
 		PHP_Z_PARAM_STREAM(stream)
 	ZEND_PARSE_PARAMETERS_END();
 
-	if ((stream->flags & (PHP_STREAM_FLAG_NO_FCLOSE | PHP_STREAM_FLAG_IN_USER_CALL)) != 0) {
+	if (PHP_STREAM_IS_FCLOSE_REFUSED(stream)) {
 		php_error_docref(NULL, E_WARNING, "cannot close the provided stream, as it must not be manually closed");
 		RETURN_LONG(-1);
 	}
@@ -882,7 +882,9 @@ PHP_FUNCTION(pclose)
 		GC_ADDREF(context->res);
 	}
 	php_stream_error_operation_begin();
-	FG(pclose_wait) = 1;
+	/* Only the destructor of a process handle reads it. The close may suspend,
+	 * and another coroutine releasing such a handle must not wait for its child. */
+	FG(pclose_wait) = ZEND_ASYNC_IS_OFF;
 	zend_list_close(stream->res);
 	FG(pclose_wait) = 0;
 	php_stream_error_operation_end(context);

@@ -111,9 +111,11 @@ static int stream_free_finish(php_stream *stream);
 static int stream_free_tail(php_stream *stream, int close_options, int preserve_handle, int release_cast,
 		int flush_result, php_stream_context *context);
 
-static zend_always_inline bool stream_in_coroutine(void)
+/* Whether an operation started here may be suspended before it returns, by the
+ * running coroutine or by user code that starts the scheduler. */
+static zend_always_inline bool stream_may_suspend(void)
 {
-	return !ZEND_ASYNC_IS_OFF && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT && ZEND_ASYNC_CURRENT_COROUTINE != NULL;
+	return !ZEND_ASYNC_IS_OFF && !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
 }
 
 static zend_always_inline uint32_t stream_pins(const php_stream *stream)
@@ -252,6 +254,47 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(streams)
 
 	forget_persistent_buffer_locks();
 	return SUCCESS;
+}
+
+static void stream_forget_operations(php_stream *stream)
+{
+	/* A deferred close is left to stream_resource_tombstone_dtor(). */
+	if (stream == NULL || stream->buffer_lock == NULL || stream->pending_free) {
+		return;
+	}
+
+	php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+
+	block->pins = 0;
+
+	for (uint8_t rank = 0; rank < 2; rank++) {
+		block->sides[rank].owner = NULL;
+		block->sides[rank].depth = 0;
+	}
+}
+
+PHPAPI void php_stream_forget_bailed_out_operations(void)
+{
+	if (!CG(unclean_shutdown) || ZEND_ASYNC_IS_OFF || ZEND_ASYNC_SCHEDULER != NULL) {
+		return;
+	}
+
+	zend_resource *res;
+
+	ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
+		if (res->type == le_stream || res->type == le_pstream) {
+			stream_forget_operations((php_stream *) res->ptr);
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	/* mysqlnd takes its streams out of regular_list. */
+	if (FG(persistent_buffer_locks) != NULL) {
+		php_stream *stream;
+
+		ZEND_HASH_FOREACH_PTR(FG(persistent_buffer_locks), stream) {
+			stream_forget_operations(stream);
+		} ZEND_HASH_FOREACH_END();
+	}
 }
 
 PHPAPI void php_stream_detach_async_io(void)
@@ -773,14 +816,27 @@ static int stream_free_finish(php_stream *stream)
 
 	block->finalizing = true;
 
-	/* The holder may be unwinding with an exception of its own. */
-	zend_object *old_exception = EG(exception);
-	EG(exception) = NULL;
+	/* The holder may be unwinding with an exception of its own. After a memory
+	 * limit error it stays in place: the engine refuses every call in that
+	 * state, silently only while the exception is set. */
+	zend_object *old_exception = NULL;
+
+	if (EXPECTED(!ZEND_HAS_OOM())) {
+		old_exception = EG(exception);
+		EG(exception) = NULL;
+	}
 
 	const int ret = stream_free_tail(stream, close_options, preserve_handle, preserve_handle ? 0 : 1, 0, context);
 
 	if (old_exception != NULL) {
-		if (EG(exception) != NULL) {
+		if (EG(exception) != NULL && (zend_is_unwind_exit(old_exception) || zend_is_graceful_exit(old_exception))) {
+			/* What onClose() has thrown must not turn an exit() into an
+			 * exception that the script can catch. */
+			zend_object *thrown = EG(exception);
+
+			EG(exception) = old_exception;
+			OBJ_RELEASE(thrown);
+		} else if (EG(exception) != NULL) {
 			zend_exception_set_previous(EG(exception), old_exception);
 		} else {
 			EG(exception) = old_exception;
@@ -805,6 +861,14 @@ static void stream_resource_tombstone_dtor(zend_resource *rsrc)
 	ZEND_ASSERT((EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN) || stream_pins(stream) == 0);
 
 	stream->res = NULL;
+
+	/* A bailout left the finish half way, in a filter's onClose() or a
+	 * wrapper's stream_close(): what it released must not be released again. */
+	if (stream->buffer_lock == NULL
+			|| stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)->finalizing) {
+		return;
+	}
+
 	stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)->pins = 0;
 	stream_free_finish(stream);
 }
@@ -946,15 +1010,24 @@ static bool stream_buffer_lock_raw(php_stream *stream, stream_buffer_side side, 
 	}
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (coroutine == NULL) {
-		return true;
-	}
-
 	php_stream_buffer_block_t *block = stream->buffer_lock != NULL
 			? stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock)
 			: stream_buffer_block_create(stream);
 	php_stream_buffer_lock_t *lock = &block->sides[side];
+
+	if (coroutine == NULL) {
+		/* The scheduler has not started, but user code inside the operation,
+		 * such as a filter, may start it, and another coroutine may close the
+		 * stream then. The caller gets the side without owning it: that pins
+		 * the stream and tells of its close, and excludes nobody, so a filter
+		 * may still wait for a Fiber that uses its stream. */
+		if (EXPECTED(!ZEND_ASYNC_EVENT_IS_CLOSED(&lock->base))) {
+			ZEND_ASYNC_EVENT_ADD_REF(&lock->base);
+			*held = lock;
+		}
+
+		return true;
+	}
 
 	/* A free in progress closed the side: it grants nobody, its owner included. */
 	if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_CLOSED(&lock->base))) {
@@ -1047,7 +1120,8 @@ static void stream_buffer_unlock_raw(php_stream_buffer_lock_t *lock)
 		return;
 	}
 
-	if (stream_buffer_lock_closed(lock) || lock->owner != ZEND_ASYNC_CURRENT_COROUTINE
+	/* No owner: the side was taken before the scheduler had started. */
+	if (stream_buffer_lock_closed(lock) || lock->owner == NULL || lock->owner != ZEND_ASYNC_CURRENT_COROUTINE
 			|| --lock->depth > 0) {
 		goto release;
 	}
@@ -1146,6 +1220,22 @@ PHPAPI bool php_stream_buffer_lock_is_closed(php_stream_buffer_lock_t *lock)
 	return stream_buffer_lock_closed(lock);
 }
 
+PHPAPI bool php_stream_pin(php_stream *stream)
+{
+	if (!stream_may_suspend()) {
+		return false;
+	}
+
+	stream_pin(stream);
+
+	return true;
+}
+
+PHPAPI void php_stream_unpin(php_stream *stream)
+{
+	stream_unpin(stream);
+}
+
 /* }}} */
 
 static zend_result stream_fill_read_buffer_locked(php_stream *stream, size_t size, php_stream_buffer_lock_t *lock)
@@ -1200,8 +1290,7 @@ static zend_result stream_fill_read_buffer_locked(php_stream *stream, size_t siz
 			}
 
 			/* wind the handle... */
-			uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-			stream->flags |= PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
+			stream->readfilters.applying++;
 			for (filter = stream->readfilters.head; filter; filter = filter->next) {
 				status = filter->fops->filter(stream, filter, brig_inp, brig_outp, NULL, flags);
 
@@ -1232,8 +1321,7 @@ static zend_result stream_fill_read_buffer_locked(php_stream *stream, size_t siz
 				brig_outp = brig_swap;
 				memset(brig_outp, 0, sizeof(*brig_outp));
 			}
-			stream->flags &= ~PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
-			stream->flags |= orig_no_remove;
+			stream->readfilters.applying--;
 
 			switch (status) {
 				case PSFS_PASS_ON:
@@ -1591,7 +1679,7 @@ PHPAPI int php_stream_stat(php_stream *stream, php_stream_statbuf *ssb)
 		return -1;
 	}
 
-	if (!stream_in_coroutine()) {
+	if (!stream_may_suspend()) {
 		return stream_stat_unpinned(stream, ssb);
 	}
 
@@ -2032,8 +2120,7 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		php_stream_bucket_append(&brig_in, bucket);
 	}
 
-	uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-	stream->flags |= PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	stream->writefilters.applying++;
 	for (php_stream_filter *filter = stream->writefilters.head; filter; filter = filter->next) {
 		/* for our return value, we are interested in the number of bytes consumed from
 		 * the first filter in the chain */
@@ -2043,6 +2130,10 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		if (UNEXPECTED(stream_buffer_lock_closed(lock))) {
 			/* A userspace filter suspended, and the close freed the chain this
 			 * loop walks. */
+			while ((bucket = brig_outp->head)) {
+				php_stream_bucket_unlink(bucket);
+				php_stream_bucket_delref(bucket);
+			}
 			status = PSFS_ERR_FATAL;
 			break;
 		}
@@ -2059,10 +2150,9 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		memset(brig_outp, 0, sizeof(*brig_outp));
 	}
 
-	/* A close in the loop has closed the stream; its flags no longer matter. */
+	/* A close in the loop has closed the stream; its counters no longer matter. */
 	if (!stream_buffer_lock_closed(lock)) {
-		stream->flags &= ~PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-		stream->flags |= orig_no_remove;
+		stream->writefilters.applying--;
 	}
 
 	switch (status) {
@@ -2222,11 +2312,10 @@ static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter
 		bool is_start_seeking, zend_off_t offset, int whence, int chain_type,
 		php_stream_buffer_lock_t *lock)
 {
-	const uint32_t no_remove_flag = chain_type == PHP_STREAM_FILTER_READ ?
-			PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE : PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
-	const uint32_t orig_no_remove = stream->flags & no_remove_flag;
+	php_stream_filter_chain *chain = chain_type == PHP_STREAM_FILTER_READ
+			? &stream->readfilters : &stream->writefilters;
 
-	stream->flags |= no_remove_flag;
+	chain->applying++;
 
 	while (filter) {
 		php_stream_filter_seekable_t seekable = (chain_type == PHP_STREAM_FILTER_READ) ?
@@ -2242,15 +2331,13 @@ static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter
 
 			if (result == FAILURE) {
 				php_error_docref(NULL, E_WARNING, "Stream filter seeking for %s failed", filter->fops->label);
-				stream->flags &= ~no_remove_flag;
-				stream->flags |= orig_no_remove;
+				chain->applying--;
 				return FAILURE;
 			}
 		}
 		filter = filter->next;
 	}
-	stream->flags &= ~no_remove_flag;
-	stream->flags |= orig_no_remove;
+	chain->applying--;
 	return SUCCESS;
 }
 
@@ -2432,7 +2519,7 @@ PHPAPI int php_stream_set_option(php_stream *stream, int option, int value, void
 
 	if (stream->ops->set_option) {
 		/* accept, recvfrom, sendto, the handshake and flock park in here. */
-		const bool pin = stream_in_coroutine();
+		const bool pin = stream_may_suspend() && option != PHP_STREAM_OPTION_DETACH_ASYNC_IO;
 
 		if (pin) {
 			stream_pin(stream);

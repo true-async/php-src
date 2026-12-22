@@ -274,11 +274,14 @@ static void php_stdiop_init_async_io(php_stdio_stream_data *self, const char *mo
 	if (file_type == FILE_TYPE_PIPE) {
 		/* GetFileType returns FILE_TYPE_PIPE for both named pipes and sockets.
 		 * GetNamedPipeInfo succeeds only for real pipes, not Winsock sockets. */
-		if (self->is_pipe || GetNamedPipeInfo((HANDLE)os_handle, NULL, NULL, NULL, NULL)) {
-			type = ZEND_ASYNC_IO_TYPE_PIPE;
-		} else {
-			type = ZEND_ASYNC_IO_TYPE_TCP;
+		if (!self->is_pipe && !GetNamedPipeInfo((HANDLE)os_handle, NULL, NULL, NULL, NULL)) {
+			/* A socket given to this process as its stdio stays synchronous: the
+			 * reactor takes a SOCKET, not a CRT descriptor, and it needs overlapped
+			 * IO, which proc_open() leaves out of the child's end of a ['socket']. */
+			return;
 		}
+
+		type = ZEND_ASYNC_IO_TYPE_PIPE;
 	} else if (file_type == FILE_TYPE_CHAR) {
 		DWORD console_mode;
 		if (GetConsoleMode((HANDLE)os_handle, &console_mode)) {
@@ -560,6 +563,13 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	if (dup_fd >= 0) {
 		self->fd = dup_fd;
 		php_stdiop_init_async_io(self, mode);
+
+		if (self->async_io == NULL) {
+			/* No reactor took the copy, and pclose() waits for a child that may
+			 * read until its last writer is gone. */
+			close(dup_fd);
+			self->fd = fileno(file);
+		}
 	}
 
 	return stream;

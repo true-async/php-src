@@ -264,6 +264,22 @@ PHPAPI bool php_network_socket_is_listening(php_socket_t socket)
 	return accepting != 0;
 }
 
+static void php_sockop_close_descriptor(php_netstream_data_t *sock)
+{
+	if (sock->poll_event) {
+		/*
+		 * Transfer the socket descriptor to the EventLoop which will close it
+		 * once all pending operations are finished.
+		 */
+		sock->poll_event->socket = sock->socket;
+		ZEND_ASYNC_EVENT_SET_CLOSE_FD(&sock->poll_event->base);
+	} else {
+		closesocket(sock->socket);
+	}
+
+	sock->socket = SOCK_ERR;
+}
+
 static int php_sockop_close(php_stream *stream, int close_handle)
 {
 	php_netstream_data_t *sock = (php_netstream_data_t*)stream->abstract;
@@ -316,18 +332,7 @@ static int php_sockop_close(php_stream *stream, int close_handle)
 			}
 #endif
 
-			if (sock->poll_event) {
-				/*
-				 * Transfer the socket descriptor to the EventLoop which will close it
-				 * once all pending operations are finished.
-				 */
-				sock->poll_event->socket = sock->socket;
-				ZEND_ASYNC_EVENT_SET_CLOSE_FD(&sock->poll_event->base);
-				sock->socket = SOCK_ERR;
-			} else {
-				closesocket(sock->socket);
-				sock->socket = SOCK_ERR;
-			}
+			php_sockop_close_descriptor(sock);
 		}
 	}
 
@@ -622,20 +627,32 @@ static int php_sockop_set_option(php_stream *stream, int option, int value, void
 
 		case PHP_STREAM_OPTION_ASYNC_SHUTDOWN:
 			/* Closed while operations of other coroutines are parked on the
-			 * socket. They are woken and fail; the descriptor is closed by
-			 * php_sockop_close() once they have left. */
+			 * socket. They are woken and fail without using the descriptor. */
 			network_async_wake_stream_socket(sock);
 
-			/* Not for a handle the caller keeps. A synchronous (persistent)
-			 * socket still has plain polls on the descriptor besides its
-			 * read and write waits (the liveness check), which no proxy
-			 * reaches: shutting it down ends them on POSIX. A listening socket
-			 * stays bound until the descriptor is closed, after the acceptors
-			 * have left; shut down, it leaves the listening state at once, and
-			 * the address can be bound again with SO_REUSEADDR. */
-			if (value && sock->socket != SOCK_ERR
-					&& (sock->is_sync || php_network_socket_is_listening(sock->socket))) {
-				shutdown(sock->socket, SHUT_RDWR);
+			/* Not for a handle the caller keeps. */
+			if (value && sock->socket != SOCK_ERR) {
+				if (!sock->is_sync && php_stream_is(stream, &php_stream_generic_socket_ops)
+						&& !php_network_socket_is_listening(sock->socket)) {
+					/* A socket of proc_open() or stream_socket_pair(). An operation
+					 * may stay for long in a user filter, which is not woken, or wait
+					 * there for this very close, while proc_close() waits for a child
+					 * that reads up to the end of file. Closed, not shut down: another
+					 * process may share the socket. Nothing may suspend here, so the
+					 * linger wait of php_sockop_close() on Windows is left out. */
+					php_sockop_close_descriptor(sock);
+					network_async_release_socket_events(sock);
+				} else if (sock->is_sync || php_network_socket_is_listening(sock->socket)) {
+					/* Any other descriptor is closed by php_sockop_close() once the
+					 * operations have left. A synchronous (persistent) socket still
+					 * has plain polls on the descriptor besides its read and write
+					 * waits (the liveness check), which no proxy reaches: shutting
+					 * it down ends them on POSIX. A listening socket stays bound
+					 * until the descriptor is closed, after the acceptors have left;
+					 * shut down, it leaves the listening state at once, and the
+					 * address can be bound again with SO_REUSEADDR. */
+					shutdown(sock->socket, SHUT_RDWR);
+				}
 			}
 
 			if (ptrparam != NULL) {

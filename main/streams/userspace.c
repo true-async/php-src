@@ -581,9 +581,7 @@ static ssize_t php_userstreamop_write(php_stream *stream, const char *buf, size_
 
 	ZVAL_STRINGL(&args[0], (char*)buf, count);
 
-	/* Async: the side's own bit, see PHP_STREAM_FLAG_IN_USER_CALL. */
-	const uint32_t orig_close_guard = stream->flags & PHP_STREAM_FLAG_IN_WRITE_USER_CALL;
-	stream->flags |= PHP_STREAM_FLAG_IN_WRITE_USER_CALL;
+	stream->user_calls++;
 
 	zend_string *func_name = ZSTR_INIT_LITERAL(USERSTREAM_WRITE, false);
 	zend_result call_result = zend_call_method_if_exists(Z_OBJ(us->object), func_name, &retval, 1, args);
@@ -595,8 +593,7 @@ static ssize_t php_userstreamop_write(php_stream *stream, const char *buf, size_
 				"%s::" USERSTREAM_WRITE " is not implemented!", ZSTR_VAL(us->wrapper->ce->name));
 	}
 
-	stream->flags &= ~PHP_STREAM_FLAG_IN_WRITE_USER_CALL;
-	stream->flags |= orig_close_guard;
+	stream->user_calls--;
 
 	/* Exception occurred */
 	if (Z_ISUNDEF(retval)) {
@@ -632,9 +629,7 @@ static ssize_t php_userstreamop_read(php_stream *stream, char *buf, size_t count
 
 	assert(us != NULL);
 
-	/* Async: the side's own bit, see PHP_STREAM_FLAG_IN_USER_CALL. */
-	const uint32_t orig_close_guard = stream->flags & PHP_STREAM_FLAG_IN_READ_USER_CALL;
-	stream->flags |= PHP_STREAM_FLAG_IN_READ_USER_CALL;
+	stream->user_calls++;
 
 	ZVAL_LONG(&args[0], count);
 	zend_string *func_name = ZSTR_INIT_LITERAL(USERSTREAM_READ, false);
@@ -700,14 +695,12 @@ static ssize_t php_userstreamop_read(php_stream *stream, char *buf, size_t count
 	}
 	zval_ptr_dtor(&retval);
 
-	stream->flags &= ~PHP_STREAM_FLAG_IN_READ_USER_CALL;
-	stream->flags |= orig_close_guard;
+	stream->user_calls--;
 
 	return didread;
 
 err:
-	stream->flags &= ~PHP_STREAM_FLAG_IN_READ_USER_CALL;
-	stream->flags |= orig_close_guard;
+	stream->user_calls--;
 	return -1;
 }
 
@@ -739,15 +732,13 @@ static int php_userstreamop_flush(php_stream *stream)
 
 	assert(us != NULL);
 
-	uint32_t orig_no_fclose = stream->flags & PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= PHP_STREAM_FLAG_NO_FCLOSE;
+	stream->user_calls++;
 
 	zend_string *func_name = ZSTR_INIT_LITERAL(USERSTREAM_FLUSH, false);
 	zend_result call_result = zend_call_method_if_exists(Z_OBJ(us->object), func_name, &retval, 0, NULL);
 	zend_string_release_ex(func_name, false);
 
-	stream->flags &= ~PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= orig_no_fclose;
+	stream->user_calls--;
 
 	int ret = call_result == SUCCESS && Z_TYPE(retval) != IS_UNDEF && zend_is_true(&retval) ? 0 : -1;
 
@@ -768,8 +759,7 @@ static int php_userstreamop_seek(php_stream *stream, zend_off_t offset, int when
 	ZVAL_LONG(&args[0], offset);
 	ZVAL_LONG(&args[1], whence);
 
-	uint32_t orig_no_fclose = stream->flags & PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= PHP_STREAM_FLAG_NO_FCLOSE;
+	stream->user_calls++;
 
 	zend_string *func_name = ZSTR_INIT_LITERAL(USERSTREAM_SEEK, false);
 	zend_result call_result = zend_call_method_if_exists(Z_OBJ(us->object), func_name, &retval, 2, args);
@@ -816,8 +806,7 @@ static int php_userstreamop_seek(php_stream *stream, zend_off_t offset, int when
 	zval_ptr_dtor(&retval);
 
 out:
-	stream->flags &= ~PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= orig_no_fclose;
+	stream->user_calls--;
 
 	return ret;
 }
@@ -1452,8 +1441,7 @@ static int php_userstreamop_cast(php_stream *stream, int castas, void **retptr)
 		break;
 	}
 
-	uint32_t orig_no_fclose = stream->flags & PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= PHP_STREAM_FLAG_NO_FCLOSE;
+	stream->user_calls++;
 
 	zend_string *func_name = ZSTR_INIT_LITERAL(USERSTREAM_CAST, false);
 	zend_result call_result = zend_call_method_if_exists(Z_OBJ(us->object), func_name, &retval, 1, args);
@@ -1497,8 +1485,7 @@ static int php_userstreamop_cast(php_stream *stream, int castas, void **retptr)
 	zval_ptr_dtor(&retval);
 
 out:
-	stream->flags &= ~PHP_STREAM_FLAG_NO_FCLOSE;
-	stream->flags |= orig_no_fclose;
+	stream->user_calls--;
 
 	return ret;
 }
