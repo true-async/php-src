@@ -1973,6 +1973,8 @@ void php_request_shutdown(void *dummy)
 		zend_observer_fcall_end_all();
 	}
 
+	php_stream_forget_bailed_out_operations();
+
 	/* 1. Call all possible shutdown functions registered with register_shutdown_function() */
 	if (PG(modules_activated)) {
 		php_call_shutdown_functions();

@@ -285,6 +285,7 @@ static pid_t waitpid_cached(php_process_handle *proc, int *wait_status, int opti
 static void proc_open_rsrc_dtor(zend_resource *rsrc)
 {
 	php_process_handle *proc = (php_process_handle*)rsrc->ptr;
+	const bool pclose_wait = FG(pclose_wait);
 #ifdef PHP_WIN32
 	DWORD wstatus;
 #elif defined(HAVE_SYS_WAIT_H)
@@ -292,6 +293,13 @@ static void proc_open_rsrc_dtor(zend_resource *rsrc)
 	int waitpid_options = 0;
 	pid_t wait_pid;
 #endif
+
+	/* The request to wait is for this handle alone. Closing the pipes and the
+	 * wait suspend the coroutine, and another one may release a handle of its
+	 * own or end a proc_close() meanwhile. */
+	if (!ZEND_ASYNC_IS_OFF) {
+		FG(pclose_wait) = 0;
+	}
 
 	/* Close all handles to avoid a deadlock */
 	for (int i = 0; i < proc->npipes; i++) {
@@ -307,14 +315,14 @@ static void proc_open_rsrc_dtor(zend_resource *rsrc)
 	 * needed as the return value of those functions.
 	 * But if we're freeing the resource because of GC, don't wait. */
 #ifdef PHP_WIN32
-	if (FG(pclose_wait)) {
+	if (pclose_wait) {
 		if (ZEND_ASYNC_IS_ACTIVE) {
 			wstatus = async_wait_process(proc->childHandle, 0);
 		} else {
 			WaitForSingleObject(proc->childHandle, INFINITE);
 		}
 	}
-	if (!ZEND_ASYNC_IS_ACTIVE) {
+	if (!pclose_wait || !ZEND_ASYNC_IS_ACTIVE) {
 		GetExitCodeProcess(proc->childHandle, &wstatus);
 	}
 	if (wstatus == STILL_ACTIVE) {
@@ -325,7 +333,7 @@ static void proc_open_rsrc_dtor(zend_resource *rsrc)
 	CloseHandle(proc->childHandle);
 
 #elif defined(HAVE_SYS_WAIT_H)
-	if (!FG(pclose_wait)) {
+	if (!pclose_wait) {
 		waitpid_options = WNOHANG;
 	}
 	do {
