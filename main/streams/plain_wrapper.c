@@ -575,6 +575,16 @@ PHPAPI php_stream *_php_stream_fopen_from_pipe(FILE *file, const char *mode STRE
 	return stream;
 }
 
+/* Drops the exception that ended a wait: the caller of the stream gets a failed operation instead. The exit
+ * that unwinds a coroutine for good, for a memory-limit error say, is not one to drop: the coroutine would run
+ * on, and after a memory-limit error every function call in it fails. */
+static void php_stdiop_drop_wait_exception(void)
+{
+	if (EG(exception) != NULL && !zend_is_unwind_exit(EG(exception))) {
+		zend_clear_exception();
+	}
+}
+
 static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t count)
 {
 	php_stdio_stream_data *data = (php_stdio_stream_data*)stream->abstract;
@@ -619,9 +629,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 				 * exception (same contract as the io_closed branch below),
 				 * dispose req (caller-owns-req contract — req->io stayed
 				 * valid because php_stdiop_shutdown() kept async_io). */
-				if (EG(exception)) {
-					zend_clear_exception();
-				}
+				php_stdiop_drop_wait_exception();
 				if (req->exception != NULL) {
 					OBJ_RELEASE(req->exception);
 					req->exception = NULL;
@@ -633,9 +641,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 
 		/* IO closed externally while parked. */
 		if (UNEXPECTED(req->io_closed)) {
-			if (EG(exception)) {
-				zend_clear_exception();
-			}
+			php_stdiop_drop_wait_exception();
 			if (req->exception != NULL) {
 				OBJ_RELEASE(req->exception);
 				req->exception = NULL;
@@ -645,7 +651,8 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 		}
 
 		if (UNEXPECTED(EG(exception)) || UNEXPECTED(req->exception != NULL)) {
-			if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)) {
+			if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)
+					&& !(EG(exception) && zend_is_unwind_exit(EG(exception)))) {
 				zend_object *exception = EG(exception) ? EG(exception) : req->exception;
 				zval rv;
 				const zval *message =
@@ -654,9 +661,7 @@ static ssize_t php_stdiop_write(php_stream *stream, const char *buf, size_t coun
 				php_error_docref(NULL, E_NOTICE, "Write of %zu bytes failed with async IO error: %s",
 						count, message ? Z_STRVAL_P(message) : "empty error");
 			}
-			if (EG(exception)) {
-				zend_clear_exception();
-			}
+			php_stdiop_drop_wait_exception();
 			if (req->exception != NULL) {
 				OBJ_RELEASE(req->exception);
 				req->exception = NULL;
@@ -791,9 +796,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 				/* Stream force-closed while parked. Same teardown as the
 				 * io_closed branch below: suppress close-induced exception,
 				 * dispose req (caller-owns contract). */
-				if (EG(exception)) {
-					zend_clear_exception();
-				}
+				php_stdiop_drop_wait_exception();
 				if (req->exception != NULL) {
 					OBJ_RELEASE(req->exception);
 					req->exception = NULL;
@@ -805,9 +808,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 
 		/* IO closed externally while parked. */
 		if (UNEXPECTED(req->io_closed)) {
-			if (EG(exception)) {
-				zend_clear_exception();
-			}
+			php_stdiop_drop_wait_exception();
 			if (req->exception != NULL) {
 				OBJ_RELEASE(req->exception);
 				req->exception = NULL;
@@ -832,7 +833,8 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 				return transferred;
 			}
 
-			if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)) {
+			if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)
+					&& !(EG(exception) && zend_is_unwind_exit(EG(exception)))) {
 				zend_object *exception = EG(exception) ? EG(exception) : req->exception;
 				zval rv;
 				const zval *message =
@@ -840,9 +842,7 @@ static ssize_t php_stdiop_read(php_stream *stream, char *buf, size_t count)
 				php_error_docref(NULL, E_NOTICE, "Read of %zu bytes failed with async IO error: %s",
 						count, message ? Z_STRVAL_P(message) : "empty error");
 			}
-			if (EG(exception)) {
-				zend_clear_exception();
-			}
+			php_stdiop_drop_wait_exception();
 			if (req->exception != NULL) {
 				OBJ_RELEASE(req->exception);
 				req->exception = NULL;
@@ -1144,9 +1144,7 @@ static int php_stdiop_sync(php_stream *stream, bool dataonly)
 			} while (!req->completed && EG(exception) == NULL);
 
 			if (UNEXPECTED(stream->pending_free)) {
-				if (EG(exception)) {
-					zend_clear_exception();
-				}
+				php_stdiop_drop_wait_exception();
 				req->dispose(req);
 				return -1;
 			}
