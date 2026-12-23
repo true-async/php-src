@@ -286,7 +286,7 @@ static bool proc_open_pipe_must_not_close(const zend_resource *pipe)
 		return false;
 	}
 	const php_stream *stream = (const php_stream*)pipe->ptr;
-	return stream != NULL && (stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) != 0;
+	return stream != NULL && php_stream_close_is_reentrant(stream);
 }
 
 /* {{{ proc_open_rsrc_dtor
