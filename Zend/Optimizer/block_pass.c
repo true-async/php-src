@@ -199,7 +199,14 @@ static void zend_optimize_block(zend_basic_block *block, zend_op_array *op_array
 				zval c;
 
 				ZVAL_COPY(&c, &ZEND_OP1_LITERAL(src));
-				if (zend_optimizer_update_op2_const(op_array, opline, &c)) {
+				if (opline->opcode == ZEND_TYPE_ASSERT) {
+					/* Does not consume its operand, which is used again later. */
+					if (zend_optimizer_update_op2_const(op_array, opline, &c)) {
+						++(*opt_count);
+					} else {
+						zval_ptr_dtor_nogc(&c);
+					}
+				} else if (zend_optimizer_update_op2_const(op_array, opline, &c)) {
 					VAR_SOURCE(op2) = NULL;
 					if (!zend_bitset_in(used_ext, VAR_NUM(src->result.var))) {
 						literal_dtor(&ZEND_OP1_LITERAL(src));
@@ -910,7 +917,7 @@ optimize_const_unary_op:
 			case ZEND_RETURN:
 				if (opline->op1_type == IS_TMP_VAR) {
 					src = VAR_SOURCE(opline->op1);
-					if (src && src->opcode == ZEND_QM_ASSIGN) {
+					if (src && src->opcode == ZEND_QM_ASSIGN && src->op1_type != IS_VAR) {
 						zend_op *op = src + 1;
 						bool optimize = true;
 

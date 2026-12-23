@@ -163,7 +163,7 @@ TSRM_API bool tsrm_is_managed_thread(void);
 #endif
 
 #if !__has_attribute(tls_model) || defined(__ANDROID__) || defined(__FreeBSD__) \
-	|| defined(__NetBSD__) || defined(__MUSL__) || defined(__HAIKU__) || defined(_AIX)
+	|| defined(__NetBSD__) || defined(__OpenBSD__) || defined(__MUSL__) || defined(__HAIKU__) || defined(_AIX)
 # define TSRM_TLS_MODEL_ATTR
 # define TSRM_TLS_MODEL_DEFAULT
 #elif defined(__PIC__) && !defined(__PIE__)

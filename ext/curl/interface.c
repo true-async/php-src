@@ -1647,14 +1647,18 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
 			zval *current_element;
 
 			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(current), current_element) {
-				add_simple_field(mime, string_key, current_element);
+				if ((form_error = add_simple_field(mime, string_key, current_element)) != CURLE_OK && error == CURLE_OK) {
+					error = form_error;
+				}
 			} ZEND_HASH_FOREACH_END();
 
 			zend_string_release_ex(string_key, 0);
 			continue;
 		}
 
-		add_simple_field(mime, string_key, current);
+		if ((form_error = add_simple_field(mime, string_key, current)) != CURLE_OK && error == CURLE_OK) {
+			error = form_error;
+		}
 
 		zend_string_release_ex(string_key, 0);
 	} ZEND_HASH_FOREACH_END();
@@ -2368,14 +2372,15 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 
 				php_curlsh *sh = Z_CURL_SHARE_P(zvalue);
 
-				curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
+				error = curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
+				if (error == CURLE_OK) {
+					if (ch->share) {
+						OBJ_RELEASE(&ch->share->std);
+					}
 
-				if (ch->share) {
-					OBJ_RELEASE(&ch->share->std);
+					GC_ADDREF(&sh->std);
+					ch->share = sh;
 				}
-
-				GC_ADDREF(&sh->std);
-				ch->share = sh;
 			}
 			break;
 

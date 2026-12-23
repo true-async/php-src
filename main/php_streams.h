@@ -310,6 +310,11 @@ PHPAPI bool php_stream_buffer_lock_is_closed(php_stream_buffer_lock_t *lock);
 PHPAPI bool php_stream_pin(php_stream *stream);
 PHPAPI void php_stream_unpin(php_stream *stream);
 
+/* Whether a close here would come from inside the user code, such as a filter, that
+ * the stream is running. A close by another coroutine is not that: it leaves the
+ * stream in memory until the user code is over. */
+PHPAPI bool php_stream_close_is_reentrant(const php_stream *stream);
+
 /* allocate a new stream for a particular ops */
 PHPAPI php_stream *_php_stream_alloc(const php_stream_ops *ops, void *abstract,
 		const char *persistent_id, const char *mode STREAMS_DC);

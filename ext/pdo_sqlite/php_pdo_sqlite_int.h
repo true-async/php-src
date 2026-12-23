@@ -69,6 +69,7 @@ typedef struct {
 	zend_string *query;
 	unsigned pre_fetched:1;
 	unsigned done:1;
+	unsigned stepping:1;
 	/* Set when execute encountered an error — stmt state is suspect,
 	 * don't put it back into the cache. */
 	unsigned do_not_cache:1;

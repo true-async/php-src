@@ -42,7 +42,8 @@ typedef struct {
 	PGconn		*server;
 	unsigned 	attached:1;
 	unsigned 	is_sync:1;
-	unsigned 	_reserved:30;
+	unsigned 	in_stmt_dtor:1;
+	unsigned 	_reserved:29;
 	pdo_pgsql_error_info	einfo;
 	Oid 		pgoid;
 	unsigned int	stmt_counter;
