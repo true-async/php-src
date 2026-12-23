@@ -255,6 +255,11 @@ static void  shutdown_destructors_coroutine_dtor(zend_coroutine_t *coroutine) /*
 	}
 }
 
+static void shutdown_destructors_entry(void)
+{
+	shutdown_destructors();
+}
+
 static bool shutdown_destructors_context_switch_handler(
 	zend_coroutine_t *coroutine, 
 	bool is_enter, 
@@ -275,13 +280,13 @@ static bool shutdown_destructors_context_switch_handler(
 	}
 
 	zend_coroutine_t *shutdown_coroutine = ZEND_ASYNC_SPAWN_WITH_SCOPE_EX(ZEND_ASYNC_MAIN_SCOPE, 1);
-	shutdown_coroutine->internal_entry = shutdown_destructors;
+	shutdown_coroutine->internal_entry = shutdown_destructors_entry;
 	shutdown_coroutine->extended_dispose = shutdown_destructors_coroutine_dtor;
 
 	return false;
 }
 
-void shutdown_destructors(void) /* {{{ */
+bool shutdown_destructors(void) /* {{{ */
 {
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 	bool should_continue = false;
@@ -364,6 +369,9 @@ void shutdown_destructors(void) /* {{{ */
 	} zend_end_try();
 
 	shutdown_context->is_started = false;
+
+	/* A destructor has started the scheduler, and its caller stopped there. */
+	return coroutine == NULL && ZEND_ASYNC_CURRENT_COROUTINE != NULL;
 }
 /* }}} */
 
