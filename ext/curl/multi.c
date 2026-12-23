@@ -107,6 +107,8 @@ PHP_FUNCTION(curl_multi_add_handle)
 			curl_async_multi_handle_init(ch, mh);
 		}
 
+		curl_async_multi_handle_added(mh);
+
 		Z_ADDREF_P(z_ch);
 		zend_llist_add_element(&mh->easyh, z_ch);
 	}
@@ -455,6 +457,7 @@ static int _php_server_push_callback(CURL *parent_ch, CURL *easy, size_t num_hea
 		if (CURL_PUSH_DENY != php_curl_get_long(&retval)) {
 		    rval = CURL_PUSH_OK;
 			zend_llist_add_element(&mh->easyh, &pz_ch);
+			curl_async_multi_handle_added(mh);
 		} else {
 			/* libcurl will free this easy handle, avoid double free */
 			ch->cp = NULL;

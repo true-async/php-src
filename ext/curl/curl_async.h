@@ -202,6 +202,11 @@ bool curl_async_multi_handle_init(php_curl *ch, php_curlm *mh);
  */
 void curl_async_multi_handle_destroy(php_curl *ch);
 
+/**
+ * @brief Counts an easy handle just added to the multi handle as running.
+ */
+void curl_async_multi_handle_added(php_curlm *mh);
+
 void curl_async_dtor(php_curlm *multi_handle);
 
 CURLMcode curl_async_multi_perform(php_curlm * curl_m, int *running_handles);
