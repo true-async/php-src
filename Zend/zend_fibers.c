@@ -829,6 +829,10 @@ static zend_string * zend_fiber_async_event_info(zend_async_event_t *event)
 {
 	const zend_fiber_event * fiber_event = (zend_fiber_event *) event;
 
+	if (UNEXPECTED(fiber_event->fiber->coroutine == NULL)) {
+		return zend_strpprintf(0, "The destroyed Fiber %d", fiber_event->fiber->std.handle);
+	}
+
 	if (fiber_event->is_suspended)
 	{
 		const zend_async_waker_t *waker = fiber_event->fiber->coroutine->waker;
@@ -1247,6 +1251,28 @@ static void coroutine_entry_point(void)
 	}
 }
 
+/* A coroutine cancelled after Fiber::start() has queued it never gets to coroutine_entry_point(),
+ * which wakes the caller of start(): the cancellation goes to the caller from here. */
+static void fiber_coroutine_dispose(zend_coroutine_t *coroutine)
+{
+	const zend_fiber *fiber = coroutine->extended_data;
+
+	if (EXPECTED(ZEND_COROUTINE_IS_STARTED(coroutine) || coroutine->exception == NULL)
+			|| fiber == NULL || fiber->yield_event == NULL) {
+		return;
+	}
+
+	zend_async_event_t *yield_event = &fiber->yield_event->base;
+
+	ZEND_ASYNC_EVENT_CLR_EXCEPTION_HANDLED(yield_event);
+	ZEND_ASYNC_CALLBACKS_NOTIFY(yield_event, NULL, coroutine->exception);
+	zend_async_callbacks_free(yield_event);
+
+	if (ZEND_ASYNC_EVENT_IS_EXCEPTION_HANDLED(yield_event)) {
+		ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+	}
+}
+
 ZEND_API zend_result zend_fiber_start(zend_fiber *fiber, zval *return_value)
 {
 	if (EXPECTED(fiber->coroutine)) {
@@ -1344,6 +1370,7 @@ static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 			ZEND_COROUTINE_SET_FIBER(fiber->coroutine);
 			fiber->coroutine->extended_data = fiber;
 			fiber->coroutine->internal_entry = coroutine_entry_point;
+			fiber->coroutine->extended_dispose = fiber_coroutine_dispose;
 
 			/* Initialize coroutine result storage for fiber */
 			ZVAL_UNDEF(&fiber->coroutine->result);
@@ -1378,6 +1405,19 @@ static void zend_fiber_release_coroutine(zend_fiber *fiber)
 	fiber->coroutine = NULL;
 
 	if (ZEND_COROUTINE_IS_FINISHED(coroutine) || false == ZEND_COROUTINE_IS_STARTED(coroutine)) {
+		/* Only the fiber can start the coroutine: whoever else holds it would wait forever. */
+		if (false == ZEND_COROUTINE_IS_FINISHED(coroutine) && false == ZEND_COROUTINE_IS_CANCELLED(coroutine)
+				&& ZEND_ASYNC_IS_ACTIVE && ZEND_ASYNC_EVENT_REFCOUNT(&coroutine->event) > 1) {
+			zend_object *exception = EG(exception);
+			EG(exception) = NULL;
+			ZEND_ASYNC_CANCEL(coroutine, NULL, false);
+
+			if (exception != NULL) {
+				zend_exception_set_previous(exception, EG(exception));
+				EG(exception) = exception;
+			}
+		}
+
 		ZEND_ASYNC_EVENT_RELEASE(&coroutine->event);
 		return;
 	}
@@ -1398,6 +1438,13 @@ static void zend_fiber_release_coroutine(zend_fiber *fiber)
 static void zend_fiber_object_destroy(zend_object *object)
 {
 	zend_fiber *fiber = (zend_fiber *) object;
+
+	/* The end of the request destroys every object, used or not. Whoever waits in start() or resume()
+	 * holds the fiber, which goes when they let it go. */
+	if (UNEXPECTED(fiber->caller_coroutine != NULL && GC_REFCOUNT(object) > 1)) {
+		GC_DEL_FLAGS(object, IS_OBJ_DESTRUCTOR_CALLED);
+		return;
+	}
 
 	if (fiber->resume_event != NULL) {
 		ZEND_ASYNC_EVENT_RELEASE(&fiber->resume_event->base);
@@ -1651,83 +1698,106 @@ ZEND_METHOD(Fiber, __construct)
 	}
 }
 
-ZEND_METHOD(Fiber, start)
+/* Coroutine path of Fiber::start(). */
+static zend_result zend_fiber_start_coroutine(zend_fiber *fiber, zval *params, uint32_t param_count,
+		HashTable *named_params, zval *return_value)
 {
-	zend_fiber *fiber = (zend_fiber *) Z_OBJ_P(ZEND_THIS);
+	zend_coroutine_t *coroutine = fiber->coroutine;
 
-	if (EXPECTED(fiber->coroutine != NULL) && ZEND_COROUTINE_IS_STARTED(fiber->coroutine)) {
-		zval *_params;
-		uint32_t _param_count;
-		HashTable *_named_params;
-		ZEND_PARSE_PARAMETERS_START(0, -1)
-			Z_PARAM_VARIADIC_WITH_NAMED(_params, _param_count, _named_params);
-		ZEND_PARSE_PARAMETERS_END();
-		(void)_params;
-		(void)_param_count;
-		(void)_named_params;
-
+	/* The coroutine takes the callable at the start, before it gets to run. */
+	if (UNEXPECTED(ZEND_COROUTINE_IS_STARTED(coroutine) || coroutine->fcall != NULL)) {
 		zend_throw_error(zend_ce_fiber_error, "Cannot start a fiber that has already been started");
-		RETURN_THROWS();
+		return FAILURE;
 	}
 
-	ZEND_PARSE_PARAMETERS_START(0, -1)
-		if (EXPECTED(fiber->coroutine != NULL)) {
-			ZEND_ASSERT(fiber->fcall != NULL && "Fiber fcall must exist after constructor");
-			Z_PARAM_VARIADIC_WITH_NAMED(
-				fiber->fcall->fci.params,
-				fiber->fcall->fci.param_count,
-				fiber->fcall->fci.named_params
-			);
-		} else {
-			Z_PARAM_VARIADIC_WITH_NAMED(fiber->fci.params, fiber->fci.param_count, fiber->fci.named_params);
-		}
-	ZEND_PARSE_PARAMETERS_END();
-
-	/* Z_PARAM_VARIADIC_WITH_NAMED sets params to point into the VM stack frame.
-	 * For coroutine path, Fiber::start() returns before params are consumed,
-	 * so we must copy them to heap memory to survive past this frame. */
-	if (EXPECTED(fiber->coroutine != NULL) && fiber->fcall != NULL) {
-		if (fiber->fcall->fci.param_count > 0) {
-			uint32_t count = fiber->fcall->fci.param_count;
-			zval *heap_params = emalloc(sizeof(zval) * count);
-			for (uint32_t i = 0; i < count; i++) {
-				ZVAL_COPY(&heap_params[i], &fiber->fcall->fci.params[i]);
-			}
-			fiber->fcall->fci.params = heap_params;
-		}
-		if (fiber->fcall->fci.named_params) {
-			GC_ADDREF(fiber->fcall->fci.named_params);
-		}
-
-		/* Transfer fcall ownership to coroutine.
-		 * Coroutine dispose calls zend_fcall_release(). */
-		fiber->coroutine->fcall = fiber->fcall;
-		fiber->fcall = NULL;
+	/* The scheduler ends such a coroutine without running it: nobody would wake the caller. */
+	if (UNEXPECTED(ZEND_COROUTINE_IS_CANCELLED(coroutine) || ZEND_COROUTINE_IS_FINISHED(coroutine))) {
+		zend_throw_error(zend_ce_fiber_error, "Cannot start a fiber that has been cancelled");
+		return FAILURE;
 	}
 
 	if (UNEXPECTED(zend_fiber_switch_blocked())) {
 		zend_throw_error(zend_ce_fiber_error, "Cannot switch fibers in current execution context");
-		RETURN_THROWS();
+		return FAILURE;
 	}
 
-	if (EXPECTED(fiber->coroutine != NULL)) {
-		if (!ZEND_ASYNC_ENQUEUE_COROUTINE(fiber->coroutine)) {
-			RETURN_THROWS();
+	/* A shutdown function or a destructor may run outside any coroutine. */
+	if (UNEXPECTED(ZEND_ASYNC_CURRENT_COROUTINE == NULL)) {
+		ZEND_ASYNC_SCHEDULER_LAUNCH();
+
+		if (UNEXPECTED(EG(exception))) {
+			return FAILURE;
+		}
+	}
+
+	ZEND_ASSERT(fiber->fcall != NULL && "Fiber fcall must exist after constructor");
+
+	/* The arguments live in the frame of Fiber::start(), which the coroutine may outlive. */
+	if (param_count > 0) {
+		zval *heap_params = emalloc(sizeof(zval) * param_count);
+
+		for (uint32_t i = 0; i < param_count; i++) {
+			ZVAL_COPY(&heap_params[i], &params[i]);
 		}
 
-		/* Coroutine refcount lifecycle:
-		 *   - After construction: refcount=1 (scheduler owns)
-		 *   - After start(): refcount=2 (fiber adds +1 here)
-		 *   - Fiber's +1 keeps the coroutine alive so that getReturn(),
-		 *     isTerminated() etc. can access it after the coroutine finishes.
-		 *   - Released in zend_fiber_object_destroy() via ZEND_ASYNC_EVENT_RELEASE. */
-		ZEND_ASYNC_EVENT_ADD_REF(&fiber->coroutine->event);
+		fiber->fcall->fci.params = heap_params;
+		fiber->fcall->fci.param_count = param_count;
+	}
 
-		if (UNEXPECTED(zend_fiber_await(fiber, return_value) == FAILURE)) {
+	if (named_params != NULL) {
+		GC_ADDREF(named_params);
+		fiber->fcall->fci.named_params = named_params;
+	}
+
+	/* Transfer fcall ownership to coroutine.
+	 * Coroutine dispose calls zend_fcall_release(). */
+	coroutine->fcall = fiber->fcall;
+	fiber->fcall = NULL;
+
+	if (!ZEND_ASYNC_ENQUEUE_COROUTINE(coroutine)) {
+		return FAILURE;
+	}
+
+	/* Coroutine refcount lifecycle:
+	 *   - After construction: refcount=1, the fiber owns it.
+	 *   - The queue has a reference of its own: start() hands it the fiber's
+	 *     and takes a new one here; the cancellation of a fiber that was not
+	 *     started adds one (async_coroutine_cancel()).
+	 *   - The fiber's keeps the coroutine alive so that getReturn(),
+	 *     isTerminated() etc. can access it after the coroutine finishes.
+	 *   - Released in zend_fiber_object_destroy() via ZEND_ASYNC_EVENT_RELEASE. */
+	ZEND_ASYNC_EVENT_ADD_REF(&coroutine->event);
+
+	return zend_fiber_await(fiber, return_value);
+}
+
+ZEND_METHOD(Fiber, start)
+{
+	zend_fiber *fiber = (zend_fiber *) Z_OBJ_P(ZEND_THIS);
+	zval *params;
+	uint32_t param_count;
+	HashTable *named_params;
+
+	ZEND_PARSE_PARAMETERS_START(0, -1)
+		Z_PARAM_VARIADIC_WITH_NAMED(params, param_count, named_params);
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (EXPECTED(fiber->coroutine != NULL)) {
+		if (UNEXPECTED(zend_fiber_start_coroutine(
+				fiber, params, param_count, named_params, return_value) == FAILURE)) {
 			RETURN_THROWS();
 		}
 
 		return;
+	}
+
+	fiber->fci.params = params;
+	fiber->fci.param_count = param_count;
+	fiber->fci.named_params = named_params;
+
+	if (UNEXPECTED(zend_fiber_switch_blocked())) {
+		zend_throw_error(zend_ce_fiber_error, "Cannot switch fibers in current execution context");
+		RETURN_THROWS();
 	}
 
 	if (fiber->context.status != ZEND_FIBER_STATUS_INIT) {
@@ -1951,7 +2021,9 @@ ZEND_METHOD(Fiber, getReturn)
 	fiber = (zend_fiber *) Z_OBJ_P(ZEND_THIS);
 
 	if (EXPECTED(fiber->coroutine)) {
-		if (ZEND_COROUTINE_IS_FINISHED(fiber->coroutine)) {
+		if (!ZEND_COROUTINE_IS_STARTED(fiber->coroutine)) {
+			message = "The fiber has not been started";
+		} else if (ZEND_COROUTINE_IS_FINISHED(fiber->coroutine)) {
 			if (fiber->flags & ZEND_FIBER_FLAG_THREW) {
 				message = "The fiber threw an exception";
 			} else if (fiber->flags & ZEND_FIBER_FLAG_BAILOUT) {
@@ -1963,8 +2035,6 @@ ZEND_METHOD(Fiber, getReturn)
 				}
 				RETURN_NULL();
 			}
-		} else if (!ZEND_COROUTINE_IS_STARTED(fiber->coroutine)) {
-			message = "The fiber has not been started";
 		} else {
 			message = "The fiber has not returned";
 		}
