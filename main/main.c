@@ -1527,7 +1527,13 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 				if (!(orig_type & E_DONT_BAIL)) {
 					/* restore memory limit */
 					zend_set_memory_limit(PG(memory_limit));
-					zend_objects_store_mark_destructed(&EG(objects_store));
+					/* A delayed memory-limit error unwinds only the coroutine that passed the limit. If
+					 * nobody takes the error after that, the request ends and marks the objects then;
+					 * until then they may belong to other coroutines, which go on. */
+					if (EG(delayed_oom).state != ZEND_OOM_STATE_HANDLING
+					 || EG(exception) == NULL || ZEND_ASYNC_CURRENT_COROUTINE == NULL) {
+						zend_objects_store_mark_destructed(&EG(objects_store));
+					}
 					if (CG(in_compilation) && (type == E_COMPILE_ERROR || type == E_PARSE)) {
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
 						 * If code is compiled during shutdown, we need to make sure the compiler is reset to a clean state,
@@ -1982,6 +1988,12 @@ void php_request_shutdown(void *dummy)
 	bool report_memleaks;
 
 	EG(flags) |= EG_FLAGS_IN_SHUTDOWN;
+
+	if (ZEND_HAS_OOM()) {
+		/* As for any fatal error, see php_error_cb() */
+		zend_objects_store_mark_destructed(&EG(objects_store));
+	}
+
 	EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
 
 	report_memleaks = PG(report_memleaks);
