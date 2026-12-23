@@ -1961,6 +1961,21 @@ zend_result php_request_startup(void)
 }
 /* }}} */
 
+static void php_run_remaining_coroutines(void)
+{
+	zend_try {
+		ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN(false);
+
+		// The scheduler pass can finalize the main coroutine here and rethrow its exit
+		// exception into EG(exception) -- this happens when the entrypoint (e.g. `php -r`) did not
+		// drive the coroutine to completion itself. With no caller left to handle it, report and
+		// release it, exactly as php_execute_script() does for the in-script path.
+		if (UNEXPECTED(EG(exception))) {
+			zend_exception_error(EG(exception), E_ERROR);
+		}
+	} zend_end_try();
+}
+
 /* {{{ php_request_shutdown */
 void php_request_shutdown(void *dummy)
 {
@@ -1988,24 +2003,32 @@ void php_request_shutdown(void *dummy)
 		php_call_shutdown_functions();
 	}
 
+	/* Before PHP shuts down completely, control is passed to the coroutines: those of the shutdown functions
+	 * run to the end before the destructors, as those of the script do, since every object is destroyed next, in
+	 * use or not. A destructor that starts the scheduler interrupts the others until its coroutines are over. */
+	EG(flags) |= EG_FLAGS_BEFORE_DESTRUCTORS;
+
+	/* Without a scheduler the pass would only flush the output buffers, too early for the destructors. */
+	if (UNEXPECTED(ZEND_ASYNC_IS_ACTIVE)) {
+		php_run_remaining_coroutines();
+	}
+
 	/* 2. Call all possible __destruct() functions */
-	zend_try {
-		zend_call_destructors();
-	} zend_end_try();
+	volatile bool is_interrupted;
 
-	// Before PHP shuts down completely,
-	// control is passed to the coroutines one last time (if any remain).
-	zend_try {
-		ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN(false);
+	do {
+		is_interrupted = false;
 
-		// The final scheduler pass can finalize the main coroutine here and rethrow its exit
-		// exception into EG(exception) -- this happens when the entrypoint (e.g. `php -r`) did not
-		// drive the coroutine to completion itself. With no caller left to handle it, report and
-		// release it, exactly as php_execute_script() does for the in-script path.
-		if (UNEXPECTED(EG(exception))) {
-			zend_exception_error(EG(exception), E_ERROR);
+		zend_try {
+			is_interrupted = zend_call_destructors();
+		} zend_end_try();
+
+		if (EXPECTED(false == is_interrupted)) {
+			EG(flags) &= ~EG_FLAGS_BEFORE_DESTRUCTORS;
 		}
-	} zend_end_try();
+
+		php_run_remaining_coroutines();
+	} while (is_interrupted);
 
 	// Detach async IO from all streams (they become sync-only).
 	// The reactor stays alive until zend_deactivate() for object destructors.

@@ -1356,11 +1356,15 @@ ZEND_API void zend_activate(void) /* {{{ */
 }
 /* }}} */
 
-void zend_call_destructors(void) /* {{{ */
+bool zend_call_destructors(void) /* {{{ */
 {
+	volatile bool is_interrupted = false;
+
 	zend_try {
-		shutdown_destructors();
+		is_interrupted = shutdown_destructors();
 	} zend_end_try();
+
+	return is_interrupted;
 }
 /* }}} */
 
