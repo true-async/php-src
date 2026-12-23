@@ -1265,6 +1265,12 @@ ZEND_API void zend_async_waker_callback_cancel(zend_async_event_t *event,
 			ZEND_ASYNC_EXCEPTION_OPERATION_CANCELLED, "Operation has been cancelled");
 
 	if (UNEXPECTED(exception != NULL)) {
+		/* It goes on to the coroutine as the previous exception of the cancellation, unless the coroutine has an
+		 * exception to resume with already: the cancellation is dropped then. */
+		if (coroutine->waker != NULL && coroutine->waker->error == NULL) {
+			ZEND_ASYNC_EVENT_SET_EXCEPTION_HANDLED(event);
+		}
+
 		GC_ADDREF(exception);
 		zend_exception_set_previous(cancel_exc, exception);
 	}

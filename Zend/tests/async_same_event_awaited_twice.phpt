@@ -53,6 +53,25 @@ delay(1);
 $state->complete('value');
 echo implode(', ', await($waiter)), "\n";
 
+// The error of a cancellation token goes on as the previous exception: it is handled, item of the wait or not.
+$fail = static fn() => throw new RuntimeException('token failed');
+
+foreach (['item too' => true, 'token only' => false] as $name => $isItem) {
+    $scope = new Async\Scope();
+    await($scope->spawn(static function () use ($name, $isItem, $fail): void {
+        $token = spawn($fail);
+        $never = (new Future(new FutureState()))->ignore();
+
+        try {
+            Async\await_all($isItem ? [$never, $token] : [$never], $token);
+        } catch (Async\OperationCanceledException $e) {
+            unset($token);
+            delay(1);
+            echo $name, ': ', $e->getPrevious()->getMessage(), "\n";
+        }
+    }));
+}
+
 ?>
 --EXPECT--
 2 times: ready, the next wait is whole
@@ -63,3 +82,5 @@ echo implode(', ', await($waiter)), "\n";
 17 times: ready, the next wait is whole
 ready
 value, value, value, value, value
+item too: token failed
+token only: token failed
