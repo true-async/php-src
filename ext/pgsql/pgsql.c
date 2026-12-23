@@ -724,17 +724,6 @@ static PHP_GINIT_FUNCTION(pgsql)
 	ADD_REGEX("#^([0-9a-f]{2,2}:){5,5}[0-9a-f]{2,2}$#ni");
 }
 
-static PHP_GSHUTDOWN_FUNCTION(pgsql)
-{
-	for (size_t i = 0; i < PGSQL_MAX_REGEXES; i++) {
-		if (pgsql_globals->regexes[i]) {
-			zend_string_release_ex(pgsql_globals->regexes[i], true);
-			pgsql_globals->regexes[i] = NULL;
-		}
-	}
-	zend_hash_destroy(&pgsql_globals->connections);
-}
-
 static void php_libpq_version(char *buf, size_t len)
 {
 	int version = PQlibVersion();
@@ -796,12 +785,18 @@ PHP_MINIT_FUNCTION(pgsql)
 	return SUCCESS;
 }
 
+static PHP_GSHUTDOWN_FUNCTION(pgsql)
+{
+	zend_hash_destroy(&pgsql_globals->connections);
+
+	for (size_t i = 0; i < PGSQL_MAX_REGEXES; i++) {
+		zend_string_release_ex(pgsql_globals->regexes[i], true);
+	}
+}
+
 PHP_MSHUTDOWN_FUNCTION(pgsql)
 {
 	UNREGISTER_INI_ENTRIES();
-	/* Per-thread globals (connections hash, regex zend_strings) are released
-	 * by PHP_GSHUTDOWN(pgsql), which runs for every thread that allocated
-	 * per-thread globals — including the main thread. */
 	return SUCCESS;
 }
 

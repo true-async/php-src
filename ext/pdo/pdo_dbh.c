@@ -1813,7 +1813,8 @@ static HashTable *dbh_get_gc(zend_object *object, zval **gc_data, int *gc_count)
 	pdo_dbh_t *dbh = php_pdo_dbh_fetch_inner(object);
 	zend_get_gc_buffer *gc_buffer = zend_get_gc_buffer_create();
 	zend_get_gc_buffer_add_zval(gc_buffer, &dbh->def_stmt_ctor_args);
-	if (dbh->methods && dbh->methods->get_gc && dbh->driver_data) {
+	if (dbh->methods && dbh->methods->get_gc && dbh->driver_data
+			&& (!dbh->is_persistent || dbh->refcount <= 2)) {
 		dbh->methods->get_gc(dbh, gc_buffer);
 	}
 	zend_get_gc_buffer_use(gc_buffer, gc_data, gc_count);
@@ -1844,7 +1845,9 @@ static void dbh_free(pdo_dbh_t *dbh, bool free_persistent)
 	int i;
 
 	/* Release stash before pool — its stmt may reference a pooled conn. */
-	pdo_dbh_release_last_failed_query_stmt(dbh);
+	if (!dbh->is_persistent || dbh->refcount <= 2) {
+		pdo_dbh_release_last_failed_query_stmt(dbh);
+	}
 
 	pdo_pool_destroy(dbh);
 
@@ -1898,6 +1901,10 @@ static void pdo_dbh_free_storage(zend_object *std)
 	/* dbh might be null if we OOMed during object initialization. */
 	if (!dbh) {
 		return;
+	}
+
+	if (!dbh->is_persistent) {
+		dbh->is_closed = 1;
 	}
 
 	/* The persistent list holds one reference, other objects may hold the rest */

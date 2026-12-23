@@ -1,5 +1,5 @@
 /* This is a generated file, edit zend_builtin_functions.stub.php instead.
- * Stub hash: dc54d75885b44b0e4f2a2a02b1b82823d32d10e2 */
+ * Stub hash: 4d845a05cab95cc13666ad39756b25c5c6753df9 */
 
 #include "zend_attributes.h"
 
