@@ -2118,6 +2118,7 @@ static int zend_jit_interrupt_handler_stub(zend_jit_ctx *jit)
 	ir_ref if_delayed_oom = ir_IF(ir_LOAD_U8(ir_ADD_OFFSET(jit_EG(delayed_oom), offsetof(zend_oom_info, state))));
 	ir_IF_TRUE(if_delayed_oom);
 	ir_CALL(IR_VOID, ir_CONST_FC_FUNC(zend_handle_delayed_oom));
+	ir_STORE(jit_EG(opline_before_exception), IR_NULL);
 	// LOAD_OPLINE()
 	jit_STORE_IP(jit, ir_LOAD_A(jit_EX(opline)));
 	ir_ref if_delayed_oom_end = ir_END();
@@ -2225,13 +2226,12 @@ static int zend_jit_undefined_function_stub(zend_jit_ctx *jit)
 	} else {
 		arg3 = ir_LOAD_A(arg3);
 	}
-	arg3 = ir_ADD_OFFSET(arg3, offsetof(zend_string, val));
 
 	ir_CALL_3(IR_VOID,
 		ir_CONST_FUNC_PROTO(zend_throw_error,
 			ir_proto_2(&jit->ctx, IR_VARARG_FUNC, IR_VOID, IR_ADDR, IR_ADDR)),
 		IR_NULL,
-		ir_CONST_ADDR("Call to undefined function %s()"),
+		ir_CONST_ADDR("Call to undefined function %pS()"),
 		arg3);
 
 	ir_IJMP(jit_STUB_ADDR(jit, jit_stub_exception_handler));
@@ -6774,7 +6774,9 @@ static int zend_jit_assign_to_variable(zend_jit_ctx   *jit,
 		if (res_inputs->count == 1) {
 			phi = res_inputs->refs[0];
 		} else {
-			phi = ir_PHI_N((var_def_info & MAY_BE_LONG & MAY_BE_LONG) ? IR_LONG : IR_DOUBLE,
+			/* var_def_info may be ANY (e.g. ASSIGN_DIM) so use the fact that phi inputs must be the same type,
+			 * and therefore use the type of the incoming values. */
+			phi = ir_PHI_N(jit->ctx.ir_base[res_inputs->refs[0]].type,
 				res_inputs->count, res_inputs->refs);
 		}
 		if (Z_MODE(var_addr) == IS_REG) {
@@ -12492,7 +12494,7 @@ static int zend_jit_fetch_dimension_address_inner(zend_jit_ctx  *jit,
 					switch (type) {
 						case BP_VAR_R:
 							ir_IF_FALSE_cold(if_found);
-							// JIT: zend_error(E_WARNING, "Undefined array key \"%s\"", ZSTR_VAL(offset_key));
+							// JIT: zend_error(E_WARNING, "Undefined array key \"%pS\"", offset_key);
 							jit_SET_EX_OPLINE(jit, opline);
 							ir_CALL(IR_VOID, jit_STUB_FUNC_ADDR(jit, jit_stub_undefined_key, IR_FASTCALL_FUNC));
 							ir_END_list(*end_inputs);
@@ -13895,7 +13897,7 @@ static int zend_jit_assign_dim_op(zend_jit_ctx   *jit,
 	return 1;
 }
 
-static int zend_jit_fe_reset(zend_jit_ctx *jit, const zend_op *opline, uint32_t op1_info)
+static int zend_jit_fe_reset(zend_jit_ctx *jit, const zend_op *opline, uint32_t op1_info, zend_jit_trace_rec *trace)
 {
 	zend_jit_addr res_addr = ZEND_ADDR_MEM_ZVAL(ZREG_FP, opline->result.var);
 
@@ -13912,6 +13914,13 @@ static int zend_jit_fe_reset(zend_jit_ctx *jit, const zend_op *opline, uint32_t 
 
 	// JIT: Z_FE_POS_P(res) = 0;
 	ir_STORE(ir_ADD_OFFSET(jit_FP(jit), opline->result.var + offsetof(zval, u2.fe_pos)), ir_CONST_U32(0));
+
+	if (trace && trace->op == ZEND_JIT_TRACE_END  && trace->stop == ZEND_JIT_TRACE_STOP_INTERPRETER) {
+		/* This is reachable only when FE_FETCH_R[W] ended the trace, so we know we branched to opline+1. */
+		if (!zend_jit_set_ip(jit, opline + 1)) {
+			return 0;
+		}
+	}
 
 	return 1;
 }
@@ -14469,7 +14478,7 @@ static int zend_jit_fetch_obj(zend_jit_ctx         *jit,
 						jit_set_Z_TYPE_INFO(jit, res_addr, _IS_ERROR);
 					} else {
 						ir_CALL_2(IR_VOID, ir_CONST_FC_FUNC(zend_jit_invalid_property_read),
-							op1_ref, ir_CONST_ADDR(Z_STRVAL_P(member)));
+							op1_ref, ir_CONST_ADDR(Z_STR_P(member)));
 						jit_set_Z_TYPE_INFO(jit, res_addr, IS_NULL);
 					}
 				} else {
@@ -14715,7 +14724,7 @@ static int zend_jit_fetch_obj(zend_jit_ctx         *jit,
 					if (!prop_type_ref) {
 						prop_type_ref = jit_Z_TYPE_INFO(jit, prop_addr);
 					}
-					ir_ref if_null_or_flase = ir_IF(ir_LE(prop_type_ref, ir_CONST_U32(IR_FALSE)));
+					ir_ref if_null_or_flase = ir_IF(ir_LE(prop_type_ref, ir_CONST_U32(IS_FALSE)));
 					ir_IF_TRUE_cold(if_null_or_flase);
 					jit_SET_EX_OPLINE(jit, opline);
 					ir_CALL_2(IR_VOID, ir_CONST_FC_FUNC(zend_jit_check_array_promotion),
@@ -17325,6 +17334,13 @@ static int zend_jit_trace_handler(zend_jit_ctx *jit, const zend_op_array *op_arr
 
 			jit_STORE_IP(jit, ir_AND_A(ref, ir_CONST_ADDR(~ZEND_VM_ENTER_BIT)));
 		} else {
+			/* A handler that jumps checks for interrupts. Once the interrupt
+			 * function has run, it returns the next opline with
+			 * ZEND_VM_ENTER_BIT set, which would fail the opline guard below
+			 * and exit to the wrong branch. */
+			if (zend_interrupt_function) {
+				ref = ir_AND_A(ref, ir_CONST_ADDR(~ZEND_VM_ENTER_BIT));
+			}
 			jit_STORE_IP(jit, ref);
 		}
 	}
@@ -17784,9 +17800,11 @@ static bool zend_jit_opline_supports_reg(const zend_op_array *op_array, zend_ssa
 		case ZEND_FETCH_LIST_R:
 			op1_info = OP1_INFO();
 			op2_info = OP2_INFO();
+			/* An aliased CV may reach the code generator without a guard for its trace type */
 			if (trace
 			 && trace->op1_type != IS_UNKNOWN
-			 && (trace->op1_type & ~(IS_TRACE_REFERENCE|IS_TRACE_INDIRECT|IS_TRACE_PACKED)) == IS_ARRAY) {
+			 && (trace->op1_type & ~(IS_TRACE_REFERENCE|IS_TRACE_INDIRECT|IS_TRACE_PACKED)) == IS_ARRAY
+			 && (opline->op1_type != IS_CV || ssa->vars[ssa_op->op1_use].alias == NO_ALIAS)) {
 				op1_info &= ~((MAY_BE_ANY|MAY_BE_UNDEF) - MAY_BE_ARRAY);
 			}
 			return ((op1_info & (MAY_BE_ANY|MAY_BE_UNDEF)) == MAY_BE_ARRAY) &&
@@ -17822,8 +17840,10 @@ static bool zend_jit_opline_supports_reg(const zend_op_array *op_array, zend_ssa
 						return false;
 					}
 				}
+				/* An aliased CV may reach the code generator without a guard for its trace type */
 				if (trace->op1_type != IS_UNKNOWN
-				 && (trace->op1_type & ~(IS_TRACE_REFERENCE|IS_TRACE_INDIRECT|IS_TRACE_PACKED)) == IS_ARRAY) {
+				 && (trace->op1_type & ~(IS_TRACE_REFERENCE|IS_TRACE_INDIRECT|IS_TRACE_PACKED)) == IS_ARRAY
+				 && (opline->op1_type != IS_CV || ssa->vars[ssa_op->op1_use].alias == NO_ALIAS)) {
 					op1_info &= ~((MAY_BE_ANY|MAY_BE_UNDEF) - MAY_BE_ARRAY);
 				}
 			} else {

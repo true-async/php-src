@@ -3411,6 +3411,7 @@ static zend_string *php_str_to_str_i_ex(zend_string *haystack, const char *lc_ha
 			if (str_len > ZSTR_LEN(lc_needle)) {
 				new_str = zend_string_safe_falloc(count, str_len - ZSTR_LEN(lc_needle), ZSTR_LEN(haystack), 0, /* fallible */ true);
 				if (UNEXPECTED(!new_str)) {
+					zend_string_release_ex(lc_needle, 0);
 					return NULL;
 				}
 			} else {
@@ -6407,6 +6408,7 @@ PHP_FUNCTION(str_split)
 		while (n_reg_segments-- > 0) {
 			/* Each segment costs a zend_string, so stop once over the limit. */
 			if (ZEND_HAS_OOM()) {
+				ZEND_HASH_FILL_FINISH();
 				RETURN_OOM();
 			}
 			ZEND_ASSERT(split_length > 0);

@@ -4307,7 +4307,23 @@ static bool zend_compile_function_name(znode *name_node, zend_ast *name_ast) /* 
 }
 /* }}} */
 
-static void zend_compile_dynamic_call(znode *result, znode *name_node, zend_ast *args_ast, uint32_t lineno, uint32_t type) /* {{{ */
+static bool zend_func_forbids_dynamic_calls(zend_string *name) /* {{{ */
+{
+	const char *str = ZSTR_VAL(name);
+	size_t len = ZSTR_LEN(name);
+	if (len > 0 && str[0] == '\\') {
+		str++;
+		len--;
+	}
+
+	/* Only internal functions have ZEND_ACC2_FORBID_DYN_CALLS, so an undefined
+	 * function at compile time can be assumed not to forbid dynamic calls. */
+	const zend_function *fbc = zend_hash_str_find_ptr_lc(CG(function_table), str, len);
+	return fbc && (fbc->common.fn_flags2 & ZEND_ACC2_FORBID_DYN_CALLS);
+}
+/* }}} */
+
+static void zend_compile_dynamic_call(znode *result, znode *name_node, zend_ast *args_ast, uint32_t lineno, uint32_t type, bool name_is_expr) /* {{{ */
 {
 	if (name_node->op_type == IS_CONST && Z_TYPE(name_node->u.constant) == IS_STRING) {
 		const char *colon;
@@ -4325,6 +4341,8 @@ static void zend_compile_dynamic_call(znode *result, znode *name_node, zend_ast 
 			/* 2 slots, for class and method */
 			opline->result.num = zend_alloc_cache_slots(2);
 			zval_ptr_dtor(&name_node->u.constant);
+		} else if (name_is_expr && zend_func_forbids_dynamic_calls(str)) {
+			zend_emit_op(NULL, ZEND_INIT_DYNAMIC_CALL, NULL, name_node);
 		} else {
 			zend_op *opline = get_next_op();
 
@@ -5338,12 +5356,12 @@ static zend_result zend_compile_func_array_map(znode *result, zend_ast_list *arg
 		return FAILURE;
 	}
 
-	/* Bail out if we do not have exactly two parameters. */
+	/* Skip the optimization if we do not have exactly two parameters. */
 	if (args->children != 2) {
 		return FAILURE;
 	}
 
-	/* Bail out if callback is not a first class callable */
+	/* Skip the optimization if callback is not a first class callable. */
 	zend_ast *callback = args->child[0];
 	if (callback->kind != ZEND_AST_CALL && callback->kind != ZEND_AST_STATIC_CALL) {
 		return FAILURE;
@@ -5372,6 +5390,25 @@ static zend_result zend_compile_func_array_map(znode *result, zend_ast_list *arg
 		if (arg->kind != ZEND_AST_ZVAL) {
 			return FAILURE;
 		}
+	}
+
+	/* Skip the optimization if the input array is known at compile time to not
+	 * be an array, before compiling any callee expressions or emitting opcodes. */
+	zend_eval_const_expr(&args->child[1]);
+	if (args->child[1]->kind == ZEND_AST_ZVAL
+	 && Z_TYPE_P(zend_ast_get_zval(args->child[1])) != IS_ARRAY) {
+		return FAILURE;
+	}
+
+	znode value;
+	value.op_type = IS_TMP_VAR;
+	value.u.op.var = get_temporary_variable();
+
+	zend_ast *call_args = zend_partial_apply(callback,
+			zend_ast_create_znode(&value));
+	if (!call_args) {
+		CG(active_op_array)->T--;
+		return FAILURE;
 	}
 
 	/* Evaluate class name */
@@ -5419,34 +5456,21 @@ static zend_result zend_compile_func_array_map(znode *result, zend_ast_list *arg
 		}
 	}
 
-	znode value;
-	value.op_type = IS_TMP_VAR;
-	value.u.op.var = get_temporary_variable();
-
-	zend_ast *call_args = zend_partial_apply(callback,
-			zend_ast_create_znode(&value));
-	if (!call_args) {
-		goto fail;
-	}
-
 	zend_op *opline;
 
 	znode array;
 	zend_compile_expr(&array, args->child[1]);
-	/* array is an argument to both ZEND_TYPE_ASSERT and to ZEND_FE_RESET_R. */
-	if (array.op_type == IS_CONST) {
-		if (Z_TYPE(array.u.constant) != IS_ARRAY) {
-			zval_ptr_dtor_nogc(&array.u.constant);
-			goto fail;
-		}
-		Z_TRY_ADDREF(array.u.constant);
-	}
 
 	/* Verify that the input array actually is an array. */
 	znode name;
 	name.op_type = IS_CONST;
 	ZVAL_STR_COPY(&name.u.constant, lcname);
 	opline = zend_emit_op(NULL, ZEND_TYPE_ASSERT, &name, &array);
+	/* array is an argument to both ZEND_TYPE_ASSERT and to ZEND_FE_RESET_R.
+	 * Addref after emitting the opline so string literals are interned first. */
+	if (opline->op2_type == IS_CONST) {
+		Z_TRY_ADDREF_P(CT_CONSTANT(opline->op2));
+	}
 	opline->lineno = lineno;
 	opline->extended_value = (2 << 16) | IS_ARRAY;
 	const zval *fbc_zv = zend_hash_find(CG(function_table), lcname);
@@ -5523,17 +5547,6 @@ static zend_result zend_compile_func_array_map(znode *result, zend_ast_list *arg
 	}
 
 	return SUCCESS;
-
-fail:
-	CG(active_op_array)->T--;
-	if (func_node.op_type == IS_CONST) {
-		zval_ptr_dtor_nogc(&func_node.u.constant);
-	}
-	if (class_node.op_type == IS_CONST) {
-		zval_ptr_dtor_nogc(&class_node.u.constant);
-	}
-
-	return FAILURE;
 }
 
 static zend_result zend_try_compile_special_func_ex(znode *result, zend_string *lcname, zend_ast_list *args, uint32_t type, uint32_t lineno) /* {{{ */
@@ -5715,7 +5728,7 @@ static void zend_compile_call(znode *result, const zend_ast *ast, uint32_t type)
 
 	if (name_ast->kind != ZEND_AST_ZVAL || Z_TYPE_P(zend_ast_get_zval(name_ast)) != IS_STRING) {
 		zend_compile_expr(&name_node, name_ast);
-		zend_compile_dynamic_call(result, &name_node, args_ast, ast->lineno, type);
+		zend_compile_dynamic_call(result, &name_node, args_ast, ast->lineno, type, /* name_is_expr */ true);
 		return;
 	}
 
@@ -5751,7 +5764,7 @@ static void zend_compile_call(znode *result, const zend_ast *ast, uint32_t type)
 		 || !fbc_is_finalized(fbc)
 		 || zend_compile_ignore_function(fbc, CG(active_op_array)->filename)) {
 			zend_string_release_ex(lcname, 0);
-			zend_compile_dynamic_call(result, &name_node, args_ast, ast->lineno, type);
+			zend_compile_dynamic_call(result, &name_node, args_ast, ast->lineno, type, /* name_is_expr */ false);
 			return;
 		}
 
@@ -7067,14 +7080,34 @@ static bool can_match_use_jumptable(const zend_ast_list *arms) {
 	return true;
 }
 
+static bool zend_is_pipe_optimizable_func_name(zend_string *name)
+{
+	/* Assert compilation adds a message operand, but this is incompatible with the
+	 * pipe optimization that uses a temporary znode for the reference elimination.
+	 * Therefore, disable the optimization for assert. */
+	if (zend_string_equals_literal_ci(name, "assert")) {
+		return false;
+	}
+
+	/* Functions that forbid dynamic calls must not be rewritten into direct calls. */
+	return !zend_func_forbids_dynamic_calls(name);
+}
+
 static bool zend_is_pipe_optimizable_callable_name(zend_ast *ast)
 {
 	if (ast->kind == ZEND_AST_ZVAL && Z_TYPE_P(zend_ast_get_zval(ast)) == IS_STRING) {
-		/* Assert compilation adds a message operand, but this is incompatible with the
-		 * pipe optimization that uses a temporary znode for the reference elimination.
-		 * Therefore, disable the optimization for assert.
-		 * Note that "assert" as a name is always treated as fully qualified. */
-		return !zend_string_equals_literal_ci(zend_ast_get_str(ast), "assert");
+		zend_string *orig_name = zend_ast_get_str(ast);
+		bool is_fully_qualified;
+		zend_string *resolved_name = zend_resolve_function_name(
+			orig_name, ast->attr, &is_fully_qualified);
+
+		bool optimizable = zend_is_pipe_optimizable_func_name(resolved_name);
+		if (optimizable && !is_fully_qualified && FC(current_namespace)) {
+			optimizable = zend_is_pipe_optimizable_func_name(orig_name);
+		}
+
+		zend_string_release_ex(resolved_name, false);
+		return optimizable;
 	}
 
 	return true;
@@ -8813,6 +8846,10 @@ static void find_implicit_binds_recursively(closure_info *info, zend_ast *ast) {
 			zend_hash_copy(&info->uses, &inner_info.uses, NULL);
 		}
 		zend_hash_destroy(&inner_info.uses);
+	} else if (ast->kind == ZEND_AST_CALLABLE_CONVERT) {
+		/* The arguments of a partial application are not child nodes. */
+		const zend_ast_fcc *fcc_ast = (const zend_ast_fcc *) ast;
+		find_implicit_binds_recursively(info, fcc_ast->args);
 	} else if (!zend_ast_is_special(ast)) {
 		uint32_t i, children = zend_ast_get_num_children(ast);
 		for (i = 0; i < children; i++) {
@@ -12292,7 +12329,6 @@ static void zend_compile_const_expr_fcc(zend_ast **ast_ptr)
 
 	if (!is_fcc) {
 		fcc->filename = zend_string_copy(CG(active_op_array)->filename);
-		/* Not unique by content, but its address is a cache key until persisted */
 		fcc->name = zend_compile_partial_name(CG(active_op_array), fcc->lineno);
 	}
 

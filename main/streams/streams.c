@@ -94,6 +94,9 @@ typedef struct {
 	 * and a pin a bailout left behind goes with it. */
 	bool finalizing;
 	uint32_t pins;
+	/* The operations among them that began before the scheduler. No side names their
+	 * owner; it is the main coroutine once there is one. */
+	uint32_t ownerless;
 	int close_options;
 	php_stream *stream;
 } php_stream_buffer_block_t;
@@ -256,6 +259,29 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(streams)
 	return SUCCESS;
 }
 
+PHPAPI bool php_stream_close_is_reentrant(const php_stream *stream)
+{
+	if ((stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) != 0) {
+		return true;
+	}
+
+	if (stream->user_calls == 0) {
+		return false;
+	}
+
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	/* Without coroutines the user code is below this call on the stack. */
+	if (coroutine == NULL || stream->buffer_lock == NULL) {
+		return true;
+	}
+
+	const php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+
+	return block->sides[STREAM_SIDE_WRITE].owner == coroutine || block->sides[STREAM_SIDE_READ].owner == coroutine
+			|| (block->ownerless > 0 && ZEND_COROUTINE_IS_MAIN(coroutine));
+}
+
 static void stream_forget_operations(php_stream *stream)
 {
 	/* A deferred close is left to stream_resource_tombstone_dtor(). */
@@ -266,6 +292,8 @@ static void stream_forget_operations(php_stream *stream)
 	php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
 
 	block->pins = 0;
+	block->ownerless = 0;
+	stream->user_calls = 0;
 
 	for (uint8_t rank = 0; rank < 2; rank++) {
 		block->sides[rank].owner = NULL;
@@ -1096,6 +1124,10 @@ static bool stream_buffer_lock(php_stream *stream, stream_buffer_side side, php_
 
 	if (*held != NULL) {
 		stream_pin(stream);
+
+		if (ZEND_ASYNC_CURRENT_COROUTINE == NULL) {
+			stream_buffer_block_of(*held)->ownerless++;
+		}
 	}
 
 	return true;
@@ -1108,7 +1140,14 @@ static void stream_buffer_unlock(php_stream_buffer_lock_t *lock)
 	}
 
 	/* Pinned by this holder, so still there. */
-	php_stream *stream = stream_buffer_block_of(lock)->stream;
+	php_stream_buffer_block_t *block = stream_buffer_block_of(lock);
+	php_stream *stream = block->stream;
+
+	/* Once the stream is closed nobody asks. */
+	if (!stream_buffer_lock_closed(lock) && (lock->owner == NULL || lock->owner != ZEND_ASYNC_CURRENT_COROUTINE)) {
+		ZEND_ASSERT(block->ownerless > 0);
+		block->ownerless--;
+	}
 
 	stream_buffer_unlock_raw(lock);
 	stream_unpin(stream);
@@ -2431,7 +2470,8 @@ static int stream_seek_locked(php_stream *stream, zend_off_t offset, int whence,
 					offset = stream->position + offset;
 				}
  				whence = SEEK_SET;
-				break;
+				/* fall through to reject a possible negative offset */
+				ZEND_FALLTHROUGH;
 			case SEEK_SET:
 				if (offset < 0) {
 					return -1;

@@ -632,11 +632,7 @@ static bool php_openssl_matches_common_name(php_stream *stream, const X509 *peer
 	}
 	name_asn1 = X509_NAME_ENTRY_get_data(name_entry);
 	cert_name_len = ASN1_STRING_get_length(name_asn1);
-	cert_name = (unsigned char *) OPENSSL_strndup((const char *) ASN1_STRING_get0_data(name_asn1), cert_name_len);
-	if (cert_name == NULL) {
-		php_stream_warn(stream, NetworkRecvFailed, "Unable to locate peer certificate CN");
-		return false;
-	}
+	cert_name = (unsigned char *) estrndup((const char *) ASN1_STRING_get0_data(name_asn1), cert_name_len);
 
 	if ((size_t)cert_name_len != strlen((const char *)cert_name)) {
 		php_stream_warn(stream, AuthFailed, "Peer certificate CN=`%.*s' is malformed", cert_name_len, (const char *)cert_name);
@@ -648,7 +644,7 @@ static bool php_openssl_matches_common_name(php_stream *stream, const X509 *peer
 			cert_name_len, (const char *)cert_name, subject_name);
 	}
 
-	OPENSSL_free(cert_name);
+	efree(cert_name);
 
 	return is_match;
 }
@@ -1583,6 +1579,33 @@ static zend_result php_openssl_enable_server_sni(
 	SSL_CTX_set_tlsext_servername_callback(sslsock->ctx, php_openssl_server_sni_callback);
 
 	return SUCCESS;
+}
+
+static void php_openssl_share_server_sni(php_stream *stream, php_openssl_netstream_data_t *sslsock,
+		const php_openssl_netstream_data_t *parent_sslsock)
+{
+	if (sslsock->sni_certs || !parent_sslsock->sni_certs || !parent_sslsock->sni_cert_count) {
+		return;
+	}
+
+	bool persistent = php_stream_is_persistent(stream);
+	unsigned count = 0;
+
+	sslsock->sni_certs = safe_pemalloc(parent_sslsock->sni_cert_count,
+		sizeof(php_openssl_sni_cert_t), 0, persistent);
+
+	for (unsigned i = 0; i < parent_sslsock->sni_cert_count; i++) {
+		const php_openssl_sni_cert_t *parent_cert = &parent_sslsock->sni_certs[i];
+		if (!parent_cert->ctx) {
+			continue;
+		}
+		SSL_CTX_up_ref(parent_cert->ctx);
+		sslsock->sni_certs[count].ctx = parent_cert->ctx;
+		sslsock->sni_certs[count].name = pestrdup(parent_cert->name, persistent);
+		count++;
+	}
+
+	sslsock->sni_cert_count = count;
 }
 
 static void php_openssl_enable_client_sni(php_stream *stream, php_openssl_netstream_data_t *sslsock) /* {{{ */
@@ -2679,7 +2702,7 @@ static zend_result php_openssl_create_server_ctx(php_stream *stream,
 	} else {
 		verify_peer = true;
 		if (FAILURE == php_openssl_enable_peer_verification(sslsock->ctx, stream)) {
-			return FAILURE;
+			goto fail;
 		}
 	}
 
@@ -2698,7 +2721,7 @@ static zend_result php_openssl_create_server_ctx(php_stream *stream,
 #endif
 	if (cipherlist) {
 		if (SSL_CTX_set_cipher_list(sslsock->ctx, cipherlist) != 1) {
-			return FAILURE;
+			goto fail;
 		}
 	}
 
@@ -2723,17 +2746,13 @@ static zend_result php_openssl_create_server_ctx(php_stream *stream,
 
 			if (alpn == NULL) {
 				php_stream_warn(stream, DecodingFailed, "Failed parsing comma-separated TLS ALPN protocol string");
-				SSL_CTX_free(sslsock->ctx);
-				sslsock->ctx = NULL;
-				return FAILURE;
+				goto fail;
 			}
 			if (sslsock->is_client) {
 				if (SSL_CTX_set_alpn_protos(sslsock->ctx, alpn, alpn_len)) {
 					php_stream_warn(stream, DecodingFailed, "Failed setting TLS ALPN protocols, protocol names must not be empty");
 					efree(alpn);
-					SSL_CTX_free(sslsock->ctx);
-					sslsock->ctx = NULL;
-					return FAILURE;
+					goto fail;
 				}
 			} else {
 				sslsock->alpn_ctx.data = (unsigned char *) pestrndup((const char*)alpn, alpn_len, php_stream_is_persistent(stream));
@@ -2750,7 +2769,7 @@ static zend_result php_openssl_create_server_ctx(php_stream *stream,
 	}
 
 	if (FAILURE == php_openssl_set_local_cert(sslsock->ctx, stream)) {
-		return FAILURE;
+		goto fail;
 	}
 
 	SSL_CTX_set_options(sslsock->ctx, ssl_ctx_options);
@@ -2761,41 +2780,52 @@ static zend_result php_openssl_create_server_ctx(php_stream *stream,
 
 	if (sslsock->is_client) {
 		if (FAILURE == php_openssl_setup_client_session(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 		if (FAILURE == php_openssl_setup_client_psk(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 #ifdef HAVE_TLS13
 		if (FAILURE == php_openssl_setup_client_early_data(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 #endif
 	} else if (PHP_STREAM_CONTEXT(stream)) {
 		if (FAILURE == php_openssl_setup_server_session(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 		if (FAILURE == php_openssl_setup_server_psk(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 #ifdef HAVE_TLS13
 		if (FAILURE == php_openssl_setup_server_early_data(stream, sslsock)) {
-			return FAILURE;
+			goto fail;
 		}
 #endif
 		if (FAILURE == php_openssl_set_server_specific_opts(stream, sslsock->ctx)) {
-			return FAILURE;
+			goto fail;
 		}
 	}
 
 #ifdef HAVE_TLS_SNI
 	/* Enable server-side SNI */
 	if (!sslsock->is_client && php_openssl_enable_server_sni(stream, sslsock, verify_peer) == FAILURE) {
-		return FAILURE;
+		goto fail;
 	}
 #endif
 
 	return SUCCESS;
+
+fail:
+	SSL_CTX_free(sslsock->ctx);
+	sslsock->ctx = NULL;
+#ifdef HAVE_TLS_ALPN
+	if (sslsock->alpn_ctx.data) {
+		pefree(sslsock->alpn_ctx.data, php_stream_is_persistent(stream));
+		sslsock->alpn_ctx.data = NULL;
+	}
+#endif
+	return FAILURE;
 }
 
 static zend_result php_openssl_setup_crypto(php_stream *stream,
@@ -2873,6 +2903,9 @@ static zend_result php_openssl_setup_crypto(php_stream *stream,
 			}
 
 			SSL_set_ex_data(sslsock->ssl_handle, php_openssl_get_ssl_stream_data_index(), stream);
+#ifdef HAVE_TLS_SNI
+			php_openssl_share_server_sni(stream, sslsock, parent_sslsock);
+#endif
 
 			if (!SSL_set_fd(sslsock->ssl_handle, sslsock->s.socket)) {
 				php_openssl_handle_ssl_error(stream, 0, true);
@@ -2899,6 +2932,8 @@ static zend_result php_openssl_setup_crypto(php_stream *stream,
 	if (sslsock->ssl_handle == NULL
 		|| !SSL_set_ex_data(sslsock->ssl_handle, php_openssl_get_ssl_stream_data_index(), stream)) {
 		php_stream_warn(stream, CreateFailed, "SSL handle creation failure");
+		SSL_free(sslsock->ssl_handle);
+		sslsock->ssl_handle = NULL;
 		SSL_CTX_free(sslsock->ctx);
 		sslsock->ctx = NULL;
 #ifdef HAVE_TLS_ALPN
@@ -3283,6 +3318,10 @@ static ssize_t php_openssl_sockop_io(int read, php_stream *stream, char *buf, si
 		/* never use a timeout with non-blocking sockets */
 		if (began_blocked && !supplemental) {
 			timeout = &sslsock->s.timeout;
+			/* timed_out describes the last read that could wait, as for plain sockets */
+			if (read) {
+				sslsock->s.timeout_event = 0;
+			}
 		}
 
 		if (timeout || supplemental) {

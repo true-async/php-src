@@ -16,6 +16,10 @@
 #include <config.h>
 #endif
 
+#include <memory>
+
+#include <unicode/msgfmt.h>
+
 extern "C" {
 #include "php_intl.h"
 #include "msgformat_class.h"
@@ -78,18 +82,28 @@ U_CFUNC PHP_FUNCTION( msgfmt_set_pattern )
 	}
 #endif
 
-	umsg_applyPattern(MSG_FORMAT_OBJECT(mfo), spattern, spattern_len, &spattern_error, &INTL_DATA_ERROR_CODE(mfo));
+	icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(MSG_FORMAT_OBJECT(mfo));
+	std::unique_ptr<icu::MessageFormat> new_mf(static_cast<icu::MessageFormat *>(mf->clone()));
+	if (!new_mf) {
+		INTL_DATA_ERROR_CODE(mfo) = U_MEMORY_ALLOCATION_ERROR;
+	} else {
+		new_mf->applyPattern(icu::UnicodeString(spattern, spattern_len), spattern_error, INTL_DATA_ERROR_CODE(mfo));
+	}
 	if (spattern) {
 		efree(spattern);
 	}
 	if (U_FAILURE(INTL_DATA_ERROR_CODE(mfo))) {
 		char *msg;
 		spprintf(&msg, 0, "Error setting symbol value at line %d, offset %d", spattern_error.line, spattern_error.offset);
+		intl_error_set_code(NULL, INTL_DATA_ERROR_CODE(mfo));
 		intl_errors_set_custom_msg(INTL_DATA_ERROR_P(mfo), msg);
 		efree(msg);
 		RETURN_FALSE;
 	}
 
+	delete mf;
+	MSG_FORMAT_OBJECT(mfo) = reinterpret_cast<UMessageFormat *>(new_mf.release());
+	mfo->mf_data.tz_set = 0;
 	if(mfo->mf_data.orig_format) {
 		efree(mfo->mf_data.orig_format);
 	}

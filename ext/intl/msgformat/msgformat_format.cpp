@@ -38,6 +38,13 @@ static void msgfmt_do_format(MessageFormatter_object *mfo, zval *args, zval *ret
 
 	umsg_format_helper(mfo, Z_ARRVAL_P(args), &formatted, &formatted_len);
 
+	if (UNEXPECTED(EG(exception))) {
+		if (formatted) {
+			efree(formatted);
+		}
+		RETURN_THROWS();
+	}
+
 	if (U_FAILURE(INTL_DATA_ERROR_CODE(mfo))) {
 		if (formatted) {
 			efree(formatted);
@@ -83,6 +90,8 @@ U_CFUNC PHP_FUNCTION( msgfmt_format_message )
 	MessageFormatter_object mf;
 	MessageFormatter_object *mfo = &mf;
 	UParseError parse_error;
+
+	intl_error_reset(NULL);
 
 	/* Parse parameters. */
 	if( zend_parse_method_parameters( ZEND_NUM_ARGS(), getThis(), "ssa",
@@ -142,6 +151,7 @@ U_CFUNC PHP_FUNCTION( msgfmt_format_message )
 
 			efree( msg );
 		} else {
+			intl_error_set_code(/* intl_error* */ NULL, INTL_DATA_ERROR_CODE( mfo ) );
 			intl_errors_set_custom_msg(/* intl_error* */ NULL, "Creating message formatter failed");
 		}
 		umsg_close(MSG_FORMAT_OBJECT(mfo));
