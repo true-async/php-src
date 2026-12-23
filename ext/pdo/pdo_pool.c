@@ -325,6 +325,58 @@ static bool pdo_pool_defines_program(const char *p, const char *const end, bool 
 	return false;
 }
 
+static bool pdo_pool_has_word(const char *p, const char *const end, const char *kw)
+{
+	while (p < end) {
+		while (p < end && !isalnum((unsigned char)*p) && *p != '_') {
+			p++;
+		}
+
+		const char *const word = p;
+		while (p < end && (isalnum((unsigned char)*p) || *p == '_')) {
+			p++;
+		}
+
+		if (p > word && pdo_pool_word_is(word, (size_t)(p - word), kw)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* What only PostgreSQL keeps in a session. Literals and comments are searched
+ * too: a word found there costs a reconnect. p is at the first keyword. */
+static bool pdo_pool_pgsql_is_stateful(const char *p, const char *const end)
+{
+	const size_t left = (size_t)(end - p);
+
+	if (left >= 6 && zend_binary_strncasecmp(p, 6, "LISTEN", 6, 6) == 0) {
+		return true;
+	}
+
+	if (left >= 6 && zend_binary_strncasecmp(p, 6, "CREATE", 6, 6) == 0
+		&& pdo_pool_has_word(p, end, "TEMP")) {
+		return true;
+	}
+
+	/* The _xact_ locks are not here: they end with the transaction. DDL is not
+	 * exempt, because CREATE TABLE ... AS runs its query. */
+	static const char *const functions[] = {
+		"set_config",
+		"pg_advisory_lock", "pg_advisory_lock_shared",
+		"pg_try_advisory_lock", "pg_try_advisory_lock_shared",
+	};
+
+	for (size_t i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
+		if (pdo_pool_has_word(p, end, functions[i])) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void pdo_pool_note_statement(pdo_dbh_t *conn, const zend_string *sql)
 {
 	if (conn == NULL || conn->pool == NULL || conn->pool_session_dirty) {
@@ -333,6 +385,7 @@ void pdo_pool_note_statement(pdo_dbh_t *conn, const zend_string *sql)
 
 	const char *p = ZSTR_VAL(sql);
 	const char *const end = p + ZSTR_LEN(sql);
+	const bool is_pgsql = strcmp(conn->driver->driver_name, "pgsql") == 0;
 
 	/* Skip whitespace and comments so the tests below see the first token. */
 	while (p < end) {
@@ -358,16 +411,26 @@ void pdo_pool_note_statement(pdo_dbh_t *conn, const zend_string *sql)
 				return;
 			}
 
+			/* PostgreSQL nests block comments, the others end at the first closer. */
 			const char *scan = p + 2;
-			while (scan + 1 < end && !(scan[0] == '*' && scan[1] == '/')) {
-				scan++;
+			uint32_t depth = 1;
+			while (depth > 0 && scan + 1 < end) {
+				if (scan[0] == '*' && scan[1] == '/') {
+					depth--;
+					scan += 2;
+				} else if (is_pgsql && scan[0] == '/' && scan[1] == '*') {
+					depth++;
+					scan += 2;
+				} else {
+					scan++;
+				}
 			}
-			if (scan + 1 >= end) {
+			if (depth > 0) {
 				/* Unterminated: whatever it hides cannot be classified. */
 				conn->pool_session_dirty = true;
 				return;
 			}
-			p = scan + 2;
+			p = scan;
 			continue;
 		}
 
@@ -378,6 +441,11 @@ void pdo_pool_note_statement(pdo_dbh_t *conn, const zend_string *sql)
 
 	/* User variables: MySQL has no SET LOCAL, so these carry request context. */
 	if (memchr(p, '@', left) != NULL) {
+		conn->pool_session_dirty = true;
+		return;
+	}
+
+	if (is_pgsql && pdo_pool_pgsql_is_stateful(p, end)) {
 		conn->pool_session_dirty = true;
 		return;
 	}
