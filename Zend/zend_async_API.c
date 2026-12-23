@@ -690,6 +690,12 @@ ZEND_API zend_coroutine_event_callback_t *zend_async_coroutine_callback_new(
 /* Waker API */
 //////////////////////////////////////////////////////////////////////
 
+/* Bytes of a trigger with room for capacity callbacks; offsetof() is right for data[] and for the data[1] of C++. */
+static zend_always_inline size_t waker_trigger_size(const uint32_t capacity)
+{
+	return offsetof(zend_async_waker_trigger_t, data) + capacity * sizeof(zend_async_event_callback_t *);
+}
+
 static zend_always_inline zend_async_waker_trigger_t *waker_trigger_create(
 		zend_async_waker_t *waker, zend_async_event_t *event, uint32_t initial_capacity)
 {
@@ -711,16 +717,7 @@ static zend_always_inline zend_async_waker_trigger_t *waker_trigger_create(
 		initial_capacity = 2;
 	}
 
-#ifdef __cplusplus
-	// Account for the [1] element already included in sizeof()
-	size_t total_size = sizeof(zend_async_waker_trigger_t)
-			+ (initial_capacity - 1) * sizeof(zend_async_event_callback_t *);
-#else
-	// Flexible array member doesn't contribute to sizeof()
-	size_t total_size = sizeof(zend_async_waker_trigger_t)
-			+ initial_capacity * sizeof(zend_async_event_callback_t *);
-#endif
-	zend_async_waker_trigger_t *trigger = (zend_async_waker_trigger_t *) emalloc(total_size);
+	zend_async_waker_trigger_t *trigger = emalloc(waker_trigger_size(initial_capacity));
 
 	trigger->length = 0;
 	trigger->capacity = initial_capacity;
@@ -742,14 +739,7 @@ static zend_always_inline zend_async_waker_trigger_t *waker_trigger_add_callback
 
 		/* Overflow: promote inline → heap with capacity 2 */
 		const uint32_t new_capacity = 2;
-#ifdef __cplusplus
-		const size_t total_size = sizeof(zend_async_waker_trigger_t)
-				+ (new_capacity - 1) * sizeof(zend_async_event_callback_t *);
-#else
-		const size_t total_size = sizeof(zend_async_waker_trigger_t)
-				+ new_capacity * sizeof(zend_async_event_callback_t *);
-#endif
-		zend_async_waker_trigger_t *heap_trigger = emalloc(total_size);
+		zend_async_waker_trigger_t *heap_trigger = emalloc(waker_trigger_size(new_capacity));
 		heap_trigger->length = 1;
 		heap_trigger->capacity = new_capacity;
 		heap_trigger->event = trigger->event;
@@ -763,12 +753,8 @@ static zend_always_inline zend_async_waker_trigger_t *waker_trigger_add_callback
 	}
 
 	if (trigger->length >= trigger->capacity) {
-		uint32_t new_capacity = trigger->capacity * 2;
-		size_t total_size = sizeof(zend_async_waker_trigger_t)
-				+ (new_capacity - 1) * sizeof(zend_async_event_callback_t *);
-
-		zend_async_waker_trigger_t *new_trigger
-				= (zend_async_waker_trigger_t *) erealloc(trigger, total_size);
+		const uint32_t new_capacity = trigger->capacity * 2;
+		zend_async_waker_trigger_t *new_trigger = erealloc(trigger, waker_trigger_size(new_capacity));
 		new_trigger->capacity = new_capacity;
 		trigger = new_trigger;
 	}
@@ -789,9 +775,10 @@ static void waker_events_dtor(zval *item)
 
 	trigger->event = NULL;
 
-	// Remove all callbacks from the event
-	for (uint32_t i = 0; i < trigger->length; i++) {
-		if (trigger->data[i] != NULL) {
+	/* Remove all callbacks from the event. A callback that is disposed of here takes itself out of trigger->data and
+	 * the last one moves into its place (coroutine_event_callback_dispose_common()), so the walk goes from the end. */
+	for (uint32_t i = trigger->length; i-- > 0;) {
+		if (i < trigger->length && trigger->data[i] != NULL) {
 			if (!event->del_callback(event, trigger->data[i])) {
 				// Optimized: ignore del_callback failure in destructor
 			}
