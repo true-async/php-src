@@ -955,6 +955,11 @@ ZEND_API zend_result ZEND_FASTCALL zval_update_constant_with_ctx(zval *p, zend_c
 			if (UNEXPECTED(result != SUCCESS)) {
 				return FAILURE;
 			}
+			if (UNEXPECTED(Z_TYPE_P(p) != IS_CONSTANT_AST)) {
+				/* Evaluated meanwhile by another coroutine: an enum case must stay one object. */
+				zval_ptr_dtor_nogc(&tmp);
+				return SUCCESS;
+			}
 			zval_ptr_dtor_nogc(p);
 			ZVAL_COPY_VALUE(p, &tmp);
 		}
@@ -1416,6 +1421,23 @@ ZEND_API bool zend_is_valid_class_name(const zend_string *name) {
 	return 1;
 }
 
+/* Another coroutine may be linking the class and wait for the autoloader of a parent. Returns true
+ * after waiting for it. */
+static zend_never_inline bool zend_wait_for_class_link(zend_string *name, zend_string *key)
+{
+	if (key) {
+		return zend_async_class_link_wait_fn(key);
+	}
+
+	size_t offset = ZSTR_VAL(name)[0] == '\\';
+	zend_string *lc_name = zend_string_alloc(ZSTR_LEN(name) - offset, 0);
+	zend_str_tolower_copy(ZSTR_VAL(lc_name), ZSTR_VAL(name) + offset, ZSTR_LEN(name) - offset);
+	bool waited = zend_async_class_link_wait_fn(lc_name);
+	zend_string_release_ex(lc_name, 0);
+
+	return waited;
+}
+
 ZEND_API zend_class_entry *zend_lookup_class_ex(zend_string *name, zend_string *key, uint32_t flags) /* {{{ */
 {
 	zend_class_entry *ce = NULL;
@@ -1456,6 +1478,15 @@ ZEND_API zend_class_entry *zend_lookup_class_ex(zend_string *name, zend_string *
 			zend_string_release_ex(lc_name, 0);
 		}
 		if (UNEXPECTED(!(ce->ce_flags & ZEND_ACC_LINKED))) {
+			if (zend_async_class_link_wait_fn != NULL
+					&& !(flags & ZEND_FETCH_CLASS_NO_AUTOLOAD) && !zend_is_compiling()) {
+				if (zend_wait_for_class_link(name, key)) {
+					return zend_lookup_class_ex(name, key, flags);
+				}
+				if (EG(exception)) {
+					return NULL;
+				}
+			}
 			if ((flags & ZEND_FETCH_CLASS_ALLOW_UNLINKED) ||
 				((flags & ZEND_FETCH_CLASS_ALLOW_NEARLY_LINKED) &&
 					(ce->ce_flags & ZEND_ACC_NEARLY_LINKED))) {
