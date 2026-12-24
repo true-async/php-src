@@ -25,14 +25,13 @@
 #include "zend_operators.h"
 #include "zend_globals.h"
 #include "zend_API.h"
+#include "zend_call_marks.h"
 #include "zend_constants_arginfo.h"
 
 /* Protection from recursive self-referencing class constants */
 #define IS_CONSTANT_VISITED_MARK    0x80
 
 #define IS_CONSTANT_VISITED(zv)     (Z_CONSTANT_FLAGS_P(zv) & IS_CONSTANT_VISITED_MARK)
-#define MARK_CONSTANT_VISITED(zv)   Z_CONSTANT_FLAGS_P(zv) |= IS_CONSTANT_VISITED_MARK
-#define RESET_CONSTANT_VISITED(zv)  Z_CONSTANT_FLAGS_P(zv) &= ~IS_CONSTANT_VISITED_MARK
 
 /* Use for special null/true/false constants. */
 static zend_constant *null_const, *true_const, *false_const;
@@ -399,9 +398,10 @@ ZEND_API zval *zend_get_class_constant_ex(zend_string *class_name, zend_string *
 			goto failure;
 		}
 
-		MARK_CONSTANT_VISITED(ret_constant);
+		zend_call_mark mark;
+		zend_call_mark_set(&mark, &Z_CONSTANT_FLAGS_P(ret_constant), IS_CONSTANT_VISITED_MARK);
 		ret = zend_update_class_constant(c, constant_name, c->ce);
-		RESET_CONSTANT_VISITED(ret_constant);
+		zend_call_mark_unset(&mark);
 
 		if (UNEXPECTED(ret != SUCCESS)) {
 			ret_constant = NULL;
