@@ -27,6 +27,7 @@
 #include "zend_API.h"
 #include "zend_exceptions.h"
 #include "zend_builtin_functions.h"
+#include "zend_call_marks.h"
 #include "zend_ini.h"
 #include "zend_vm.h"
 #include "zend_dtrace.h"
@@ -865,6 +866,7 @@ static void executor_globals_ctor(zend_executor_globals *executor_globals) /* {{
 	executor_globals->strtod_state.p5s = NULL;
 	executor_globals->strtod_state.result = NULL;
 	memset(&executor_globals->delayed_oom, 0, sizeof(executor_globals->delayed_oom));
+	executor_globals->call_marks = NULL;
 }
 /* }}} */
 
@@ -1291,6 +1293,11 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 	CG(in_compilation) = 0;
 	CG(memoize_mode) = 0;
 	EG(current_execute_data) = NULL;
+	if (UNEXPECTED(ZEND_ASYNC_IS_ACTIVE)) {
+		/* The calls do not return. Shutdown functions still run and may meet the data. */
+		zend_call_marks_park();
+	}
+	EG(call_marks) = NULL;
 	LONGJMP(*EG(bailout), FAILURE);
 }
 /* }}} */

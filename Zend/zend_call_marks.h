@@ -1,0 +1,57 @@
+/*
+   +----------------------------------------------------------------------+
+   | Copyright © The PHP Group and Contributors.                          |
+   +----------------------------------------------------------------------+
+   | This source file is subject to the Modified BSD License that is      |
+   | bundled with this package in the file LICENSE, and is available      |
+   | through the World Wide Web at <https://www.php.net/license/>.        |
+   |                                                                      |
+   | SPDX-License-Identifier: BSD-3-Clause                                |
+   +----------------------------------------------------------------------+
+   | Authors: Edmond                                                      |
+   +----------------------------------------------------------------------+
+*/
+
+#ifndef ZEND_CALL_MARKS_H
+#define ZEND_CALL_MARKS_H
+
+#include "zend_globals.h"
+#include "zend_globals_macros.h"
+
+/*
+ * A call that runs PHP code marks shared data to recognise itself when that code comes back to it:
+ * "__get() is running for this property". The mark means nothing to another coroutine, which meets it
+ * only because the code waits. EG(call_marks) lists the marks of the running coroutine, innermost first,
+ * so that the scheduler can take them off while it waits.
+ *
+ * A mark lives on the C stack of the call that sets it. The marked data must outlive the call.
+ */
+typedef struct _zend_call_mark {
+	struct _zend_call_mark *prev;
+	uint32_t *flags;
+	uint32_t mask;
+} zend_call_mark;
+
+static zend_always_inline void zend_call_mark_set(zend_call_mark *mark, uint32_t *flags, uint32_t mask)
+{
+	*flags |= mask;
+	mark->flags = flags;
+	mark->mask = mask;
+	mark->prev = EG(call_marks);
+	EG(call_marks) = mark;
+}
+
+static zend_always_inline void zend_call_mark_unset(const zend_call_mark *mark)
+{
+	*mark->flags &= ~mark->mask;
+	EG(call_marks) = mark->prev;
+}
+
+BEGIN_EXTERN_C()
+/* Takes the marks of the running coroutine off, before another one runs. */
+ZEND_API void zend_call_marks_park(void);
+/* Puts them back, before the coroutine goes on. `marks` is what EG(call_marks) was. */
+ZEND_API void zend_call_marks_unpark(zend_call_mark *marks);
+END_EXTERN_C()
+
+#endif /* ZEND_CALL_MARKS_H */

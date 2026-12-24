@@ -27,6 +27,7 @@
 #include "zend_object_handlers.h"
 #include "zend_interfaces.h"
 #include "zend_exceptions.h"
+#include "zend_call_marks.h"
 #include "zend_closures.h"
 #include "zend_compile.h"
 #include "zend_hash.h"
@@ -752,6 +753,7 @@ ZEND_API zval *zend_std_read_property(zend_object *zobj, zend_string *name, int 
 	uintptr_t property_offset;
 	const zend_property_info *prop_info = NULL;
 	uint32_t *guard = NULL;
+	zend_call_mark mark;
 	bool release_zobj = false;
 
 #if DEBUG_OBJECT_HANDLERS
@@ -927,9 +929,9 @@ try_again:
 		if (!((*guard) & IN_ISSET)) {
 			GC_ADDREF(zobj);
 
-			*guard |= IN_ISSET;
+			zend_call_mark_set(&mark, guard, IN_ISSET);
 			zend_std_call_issetter(zobj, name, &tmp_result);
-			*guard &= ~IN_ISSET;
+			zend_call_mark_unset(&mark);
 
 			if (!zend_is_true(&tmp_result)) {
 				retval = &EG(uninitialized_zval);
@@ -983,9 +985,9 @@ try_again:
 call_getter_addref:
 			GC_ADDREF(zobj);
 call_getter:
-			*guard |= IN_GET; /* prevent circular getting */
+			zend_call_mark_set(&mark, guard, IN_GET); /* prevent circular getting */
 			zend_std_call_getter(zobj, name, rv);
-			*guard &= ~IN_GET;
+			zend_call_mark_unset(&mark);
 
 			if (Z_TYPE_P(rv) != IS_UNDEF) {
 				retval = rv;
@@ -1030,9 +1032,9 @@ uninit_error:
 					? IN_ISSET : IN_GET;
 				guard = zend_get_property_guard(instance, name);
 				if (!((*guard) & guard_type)) {
-					(*guard) |= guard_type;
+					zend_call_mark_set(&mark, guard, guard_type);
 					retval = zend_std_read_property(instance, name, type, cache_slot, rv);
-					(*guard) &= ~guard_type;
+					zend_call_mark_unset(&mark);
 					goto release_zobj_exit;
 				}
 			}
@@ -1084,9 +1086,10 @@ static zval *forward_write_to_lazy_object(zend_object *zobj,
 	if (UNEXPECTED(guarded && (instance->ce->ce_flags & ZEND_ACC_USE_GUARDS))) {
 		uint32_t *guard = zend_get_property_guard(instance, name);
 		if (!((*guard) & IN_SET)) {
-			(*guard) |= IN_SET;
+			zend_call_mark mark;
+			zend_call_mark_set(&mark, guard, IN_SET);
 			variable_ptr = zend_std_write_property(instance, name, &backup, cache_slot);
-			(*guard) &= ~IN_SET;
+			zend_call_mark_unset(&mark);
 			goto exit;
 		}
 	}
@@ -1291,10 +1294,11 @@ found:;
 		}
 
 		if (!((*guard) & IN_SET)) {
+			zend_call_mark mark;
 			GC_ADDREF(zobj);
-			(*guard) |= IN_SET; /* prevent circular setting */
+			zend_call_mark_set(&mark, guard, IN_SET); /* prevent circular setting */
 			zend_std_call_setter(zobj, name, value);
-			(*guard) &= ~IN_SET;
+			zend_call_mark_unset(&mark);
 			OBJ_RELEASE(zobj);
 			variable_ptr = value;
 		} else if (EXPECTED(!IS_WRONG_PROPERTY_OFFSET(property_offset))) {
@@ -1494,9 +1498,10 @@ try_again:
 					if (guarded && (instance->ce->ce_flags & ZEND_ACC_USE_GUARDS)) {
 						uint32_t *guard = zend_get_property_guard(instance, name);
 						if (!(*guard & IN_GET)) {
-							(*guard) |= IN_GET;
+							zend_call_mark mark;
+							zend_call_mark_set(&mark, guard, IN_GET);
 							retval = zend_std_get_property_ptr_ptr(instance, name, type, cache_slot);
-							(*guard) &= ~IN_GET;
+							zend_call_mark_unset(&mark);
 							return retval;
 						}
 					}
@@ -1554,9 +1559,10 @@ try_again:
 				if (guarded && (instance->ce->ce_flags & ZEND_ACC_USE_GUARDS)) {
 					uint32_t *guard = zend_get_property_guard(instance, name);
 					if (!(*guard & IN_GET)) {
-						(*guard) |= IN_GET;
+						zend_call_mark mark;
+						zend_call_mark_set(&mark, guard, IN_GET);
 						retval = zend_std_get_property_ptr_ptr(instance, name, type, cache_slot);
-						(*guard) &= ~IN_GET;
+						zend_call_mark_unset(&mark);
 						return retval;
 					}
 				}
@@ -1696,10 +1702,11 @@ ZEND_API void zend_std_unset_property(zend_object *zobj, zend_string *name, void
 		}
 		if (!((*guard) & IN_UNSET)) {
 			/* have unsetter - try with it! */
+			zend_call_mark mark;
 			GC_ADDREF(zobj);
-			(*guard) |= IN_UNSET; /* prevent circular unsetting */
+			zend_call_mark_set(&mark, guard, IN_UNSET); /* prevent circular unsetting */
 			zend_std_call_unsetter(zobj, name);
-			(*guard) &= ~IN_UNSET;
+			zend_call_mark_unset(&mark);
 			OBJ_RELEASE(zobj);
 			return;
 		} else if (UNEXPECTED(IS_WRONG_PROPERTY_OFFSET(property_offset))) {
@@ -1721,9 +1728,10 @@ ZEND_API void zend_std_unset_property(zend_object *zobj, zend_string *name, void
 		if (UNEXPECTED(guard && zobj->ce->ce_flags & ZEND_ACC_USE_GUARDS)) {
 			guard = zend_get_property_guard(zobj, name);
 			if (!((*guard) & IN_UNSET)) {
-				(*guard) |= IN_UNSET;
+				zend_call_mark mark;
+				zend_call_mark_set(&mark, guard, IN_UNSET);
 				zend_std_unset_property(zobj, name, cache_slot);
-				(*guard) &= ~IN_UNSET;
+				zend_call_mark_unset(&mark);
 				return;
 			}
 		}
@@ -2513,10 +2521,11 @@ found:
 
 		if (!((*guard) & IN_ISSET)) {
 			zval rv;
+			zend_call_mark mark;
 
 			/* have issetter - try with it! */
 			GC_ADDREF(zobj);
-			(*guard) |= IN_ISSET; /* prevent circular getting */
+			zend_call_mark_set(&mark, guard, IN_ISSET); /* prevent circular getting */
 			zend_std_call_issetter(zobj, name, &rv);
 			result = zend_is_true(&rv);
 			zval_ptr_dtor(&rv);
@@ -2535,16 +2544,17 @@ found:
 				if (prop) {
 					result = i_zend_is_true(prop);
 				} else if (EXPECTED(!EG(exception)) && zobj->ce->__get && !((*guard) & IN_GET)) {
-					(*guard) |= IN_GET;
+					zend_call_mark get_mark;
+					zend_call_mark_set(&get_mark, guard, IN_GET);
 					zend_std_call_getter(zobj, name, &rv);
-					(*guard) &= ~IN_GET;
+					zend_call_mark_unset(&get_mark);
 					result = i_zend_is_true(&rv);
 					zval_ptr_dtor(&rv);
 				} else {
 					result = false;
 				}
 			}
-			(*guard) &= ~IN_ISSET;
+			zend_call_mark_unset(&mark);
 			OBJ_RELEASE(zobj);
 		} else {
 			goto lazy_init;
@@ -2566,9 +2576,10 @@ lazy_init:
 			if (UNEXPECTED(zobj->ce->__isset)) {
 				uint32_t *guard = zend_get_property_guard(zobj, name);
 				if (!((*guard) & IN_ISSET)) {
-					(*guard) |= IN_ISSET;
+					zend_call_mark mark;
+					zend_call_mark_set(&mark, guard, IN_ISSET);
 					result = zend_std_has_property(zobj, name, has_set_exists, cache_slot);
-					(*guard) &= ~IN_ISSET;
+					zend_call_mark_unset(&mark);
 					return result;
 				}
 			}

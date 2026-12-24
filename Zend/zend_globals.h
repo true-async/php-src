@@ -361,7 +361,10 @@ struct _zend_executor_globals {
 	/* See comment on zend_compiler_globals.padding. */
 	union {
 		uint64_t padding[8];
-		// struct { Add here. };
+		struct {
+			/* See zend_call_marks.h */
+			struct _zend_call_mark *call_marks;
+		};
 	};
 };
 

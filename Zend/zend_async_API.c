@@ -14,6 +14,7 @@
   +----------------------------------------------------------------------+
 */
 #include "zend_async_API.h"
+#include "zend_call_marks.h"
 #include "zend_exceptions.h"
 
 #ifdef ZTS
@@ -2166,3 +2167,31 @@ ZEND_API void zend_fcall_release(zend_fcall_t *fcall)
 	efree(fcall);
 }
 
+
+#define ZEND_GUARD_PROPERTY_CALL_MASK \
+	(ZEND_GUARD_PROPERTY_GET | ZEND_GUARD_PROPERTY_SET | ZEND_GUARD_PROPERTY_UNSET | ZEND_GUARD_PROPERTY_ISSET)
+
+ZEND_API void zend_call_marks_park(void)
+{
+	for (const zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+		*mark->flags &= ~mark->mask;
+
+		/* zend_get_property_guard() gives a guard without flags to another property. */
+		if (mark->mask & ZEND_GUARD_PROPERTY_CALL_MASK) {
+			*mark->flags |= ZEND_GUARD_PROPERTY_PARKED;
+		}
+	}
+
+	EG(call_marks) = NULL;
+}
+
+ZEND_API void zend_call_marks_unpark(zend_call_mark *marks)
+{
+	ZEND_ASSERT(EG(call_marks) == NULL);
+
+	for (const zend_call_mark *mark = marks; mark != NULL; mark = mark->prev) {
+		*mark->flags |= mark->mask;
+	}
+
+	EG(call_marks) = marks;
+}
