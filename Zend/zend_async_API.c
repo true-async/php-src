@@ -195,6 +195,7 @@ zend_async_engine_shutdown_t zend_async_engine_shutdown_fn = bool_stub;
 zend_async_before_fork_t zend_async_before_fork_fn = NULL;
 zend_async_after_fork_child_t zend_async_after_fork_child_fn = NULL;
 zend_async_class_link_wait_t zend_async_class_link_wait_fn = NULL;
+zend_async_hold_cancellation_t zend_async_hold_cancellation_fn = NULL;
 zend_async_once_wait_t zend_async_once_wait_fn = NULL;
 zend_async_once_end_t zend_async_once_end_fn = NULL;
 zend_async_get_coroutines_t zend_async_get_coroutines_fn = get_coroutines_stub;

@@ -2418,6 +2418,15 @@ ZEND_API void zend_async_fork_register(zend_async_before_fork_t before_fork_fn,
 typedef bool (*zend_async_class_link_wait_t)(const zend_string *key);
 ZEND_API extern zend_async_class_link_wait_t zend_async_class_link_wait_fn;
 
+/**
+ * With true, keeps a cancellation from the current coroutine while it does what an exception must not
+ * interrupt, and returns whether it does: not when something else keeps it already, or without a
+ * coroutine. If it returned true, a call with false follows, which throws the cancellation that has
+ * come meanwhile. NULL without a scheduler.
+ */
+typedef bool (*zend_async_hold_cancellation_t)(bool hold);
+ZEND_API extern zend_async_hold_cancellation_t zend_async_hold_cancellation_fn;
+
 /* Work done once for all coroutines, since ABI 0.30 */
 
 /**

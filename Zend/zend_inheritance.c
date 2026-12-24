@@ -3556,6 +3556,7 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 	uint32_t is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
 	uint32_t i, j;
 	zval *zv;
+	bool cancellation_held = false;
 	ALLOCA_FLAG(use_heap)
 
 	SET_ALLOCA_FLAG(use_heap);
@@ -3831,6 +3832,8 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 		if (CG(current_linking_class)) {
 			ce->ce_flags |= ZEND_ACC_CACHEABLE;
 		}
+		/* An exception of an autoloader is fatal here: the class can neither be linked nor removed. */
+		cancellation_held = zend_async_hold_cancellation_fn != NULL && zend_async_hold_cancellation_fn(true);
 		load_delayed_classes(ce);
 		if (ce->ce_flags & ZEND_ACC_UNRESOLVED_VARIANCE) {
 			resolve_delayed_variance_obligations(ce);
@@ -3887,6 +3890,10 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 
 	if (ZSTR_HAS_CE_CACHE(ce->name)) {
 		ZSTR_SET_CE_CACHE(ce->name, ce);
+	}
+
+	if (UNEXPECTED(cancellation_held)) {
+		zend_async_hold_cancellation_fn(false);
 	}
 
 	return ce;
