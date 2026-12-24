@@ -491,6 +491,8 @@ ZEND_API size_t zend_print_zval(zval *expr, int indent) /* {{{ */
 
 void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 {
+	zend_call_mark mark;
+
 	switch (Z_TYPE_P(expr)) {
 		case IS_ARRAY:
 			smart_str_appends(buf, "Array (");
@@ -499,11 +501,13 @@ void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 					smart_str_appends(buf, " *RECURSION*");
 					return;
 				}
-				GC_PROTECT_RECURSION(Z_ARRVAL_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 			}
 			print_flat_hash(buf, Z_ARRVAL_P(expr));
 			smart_str_appendc(buf, ')');
-			GC_TRY_UNPROTECT_RECURSION(Z_ARRVAL_P(expr));
+			if (!(GC_FLAGS(Z_ARRVAL_P(expr)) & GC_IMMUTABLE)) {
+				zend_call_mark_unset(&mark);
+			}
 			break;
 		case IS_OBJECT:
 		{
@@ -520,9 +524,9 @@ void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 
 			properties = Z_OBJPROP_P(expr);
 			if (properties) {
-				GC_PROTECT_RECURSION(Z_OBJ_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 				print_flat_hash(buf, properties);
-				GC_UNPROTECT_RECURSION(Z_OBJ_P(expr));
+				zend_call_mark_unset(&mark);
 			}
 			smart_str_appendc(buf, ')');
 			break;
@@ -555,6 +559,8 @@ ZEND_API void zend_print_flat_zval_r(zval *expr)
 
 static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* {{{ */
 {
+	zend_call_mark mark;
+
 	switch (Z_TYPE_P(expr)) {
 		case IS_ARRAY:
 			smart_str_appends(buf, "Array\n");
@@ -563,10 +569,12 @@ static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* 
 					smart_str_appends(buf, " *RECURSION*");
 					return;
 				}
-				GC_PROTECT_RECURSION(Z_ARRVAL_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 			}
 			print_hash(buf, Z_ARRVAL_P(expr), indent, false);
-			GC_TRY_UNPROTECT_RECURSION(Z_ARRVAL_P(expr));
+			if (!(GC_FLAGS(Z_ARRVAL_P(expr)) & GC_IMMUTABLE)) {
+				zend_call_mark_unset(&mark);
+			}
 			break;
 		case IS_OBJECT:
 			{
@@ -600,9 +608,9 @@ static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* 
 					break;
 				}
 
-				ZEND_GUARD_OR_GC_PROTECT_RECURSION(guard, DEBUG, zobj);
+				ZEND_CALL_MARK_GUARD_OR_GC(&mark, guard, DEBUG, zobj);
 				print_hash(buf, properties, indent, true);
-				ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, DEBUG, zobj);
+				zend_call_mark_unset(&mark);
 
 				zend_release_properties(properties);
 				break;

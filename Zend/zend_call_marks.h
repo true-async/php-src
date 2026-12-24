@@ -62,6 +62,18 @@ static zend_always_inline void zend_call_mark_unset(const zend_call_mark *mark)
 	EG(call_marks) = mark->prev;
 }
 
+/* The mark GC_PROTECT_RECURSION() makes, for an array or object that is not immutable */
+static zend_always_inline void zend_call_mark_protect(zend_call_mark *mark, zend_refcounted *ref)
+{
+	ZEND_ASSERT(!(GC_FLAGS(ref) & GC_IMMUTABLE));
+	zend_call_mark_set(mark, &GC_TYPE_INFO(ref), GC_PROTECTED << GC_FLAGS_SHIFT);
+}
+
+/* The mark ZEND_GUARD_OR_GC_PROTECT_RECURSION() makes */
+#define ZEND_CALL_MARK_GUARD_OR_GC(mark, guard, type, obj) \
+	zend_call_mark_set(mark, (guard) ? (guard) : &GC_TYPE_INFO(obj), \
+		(guard) ? ZEND_GUARD_RECURSION_TYPE(type) : (GC_PROTECTED << GC_FLAGS_SHIFT))
+
 /* The mark becomes a part of a bigger structure of the call. zend_call_mark_remove() takes it off the list. */
 static zend_always_inline void zend_call_mark_add(
 		zend_call_mark *mark, void (*handler)(zend_call_mark *mark, zend_call_mark_event event))
