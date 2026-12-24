@@ -2173,9 +2173,14 @@ ZEND_API void zend_fcall_release(zend_fcall_t *fcall)
 #define ZEND_GUARD_PROPERTY_CALL_MASK \
 	(ZEND_GUARD_PROPERTY_GET | ZEND_GUARD_PROPERTY_SET | ZEND_GUARD_PROPERTY_UNSET | ZEND_GUARD_PROPERTY_ISSET)
 
-ZEND_API void zend_call_marks_park(void)
+static void zend_call_marks_take_off(zend_call_mark_event event)
 {
-	for (const zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+	for (zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL) {
+			mark->handler(mark, event);
+			continue;
+		}
+
 		*mark->flags &= ~mark->mask;
 
 		/* zend_get_property_guard() gives a guard without flags to another property. */
@@ -2187,12 +2192,26 @@ ZEND_API void zend_call_marks_park(void)
 	EG(call_marks) = NULL;
 }
 
+ZEND_API void zend_call_marks_park(void)
+{
+	zend_call_marks_take_off(ZEND_CALL_MARK_PARK);
+}
+
+ZEND_API void zend_call_marks_abandon(void)
+{
+	zend_call_marks_take_off(ZEND_CALL_MARK_ABANDON);
+}
+
 ZEND_API void zend_call_marks_unpark(zend_call_mark *marks)
 {
 	ZEND_ASSERT(EG(call_marks) == NULL);
 
-	for (const zend_call_mark *mark = marks; mark != NULL; mark = mark->prev) {
-		*mark->flags |= mark->mask;
+	for (zend_call_mark *mark = marks; mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL) {
+			mark->handler(mark, ZEND_CALL_MARK_UNPARK);
+		} else {
+			*mark->flags |= mark->mask;
+		}
 	}
 
 	EG(call_marks) = marks;

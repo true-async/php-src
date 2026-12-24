@@ -1295,7 +1295,7 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 	EG(current_execute_data) = NULL;
 	if (UNEXPECTED(ZEND_ASYNC_IS_ACTIVE)) {
 		/* The calls do not return. Shutdown functions still run and may meet the data. */
-		zend_call_marks_park();
+		zend_call_marks_abandon();
 	}
 	EG(call_marks) = NULL;
 	LONGJMP(*EG(bailout), FAILURE);

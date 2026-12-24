@@ -26,11 +26,26 @@
  *
  * A mark lives on the C stack of the call that sets it. The marked data must outlive the call.
  */
-typedef struct _zend_call_mark {
-	struct _zend_call_mark *prev;
+typedef struct _zend_call_mark zend_call_mark;
+
+typedef enum {
+	/* The coroutine waits: hide what the call has begun. */
+	ZEND_CALL_MARK_PARK,
+	/* It goes on. */
+	ZEND_CALL_MARK_UNPARK,
+	/* A bailout: the call does not return. */
+	ZEND_CALL_MARK_ABANDON
+} zend_call_mark_event;
+
+struct _zend_call_mark {
+	zend_call_mark *prev;
+	/* The flags that hold the mark, or NULL if `handler` does the work. */
 	uint32_t *flags;
-	uint32_t mask;
-} zend_call_mark;
+	union {
+		uint32_t mask;
+		void (*handler)(zend_call_mark *mark, zend_call_mark_event event);
+	};
+};
 
 static zend_always_inline void zend_call_mark_set(zend_call_mark *mark, uint32_t *flags, uint32_t mask)
 {
@@ -47,11 +62,28 @@ static zend_always_inline void zend_call_mark_unset(const zend_call_mark *mark)
 	EG(call_marks) = mark->prev;
 }
 
+/* The mark becomes a part of a bigger structure of the call. zend_call_mark_remove() takes it off the list. */
+static zend_always_inline void zend_call_mark_add(
+		zend_call_mark *mark, void (*handler)(zend_call_mark *mark, zend_call_mark_event event))
+{
+	mark->flags = NULL;
+	mark->handler = handler;
+	mark->prev = EG(call_marks);
+	EG(call_marks) = mark;
+}
+
+static zend_always_inline void zend_call_mark_remove(const zend_call_mark *mark)
+{
+	EG(call_marks) = mark->prev;
+}
+
 BEGIN_EXTERN_C()
 /* Takes the marks of the running coroutine off, before another one runs. */
 ZEND_API void zend_call_marks_park(void);
 /* Puts them back, before the coroutine goes on. `marks` is what EG(call_marks) was. */
 ZEND_API void zend_call_marks_unpark(zend_call_mark *marks);
+/* Takes them off for good. */
+ZEND_API void zend_call_marks_abandon(void);
 END_EXTERN_C()
 
 #endif /* ZEND_CALL_MARKS_H */

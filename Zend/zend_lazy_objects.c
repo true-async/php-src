@@ -37,6 +37,8 @@
  */
 
 #include "zend_API.h"
+#include "zend_async_API.h"
+#include "zend_call_marks.h"
 #include "zend_compile.h"
 #include "zend_execute.h"
 #include "zend_gc.h"
@@ -63,7 +65,23 @@ typedef struct _zend_lazy_object_info {
 	} u;
 	zend_lazy_object_flags_t flags;
 	int lazy_properties_count;
+	/* The call of the initializer, NULL while it does not run */
+	struct _zend_lazy_object_call *call;
 } zend_lazy_object_info;
+
+/* A running initializer. While its coroutine waits the object is lazy again for the others, with the values it had
+ * before, and they wait for the initializer when they need it. */
+typedef struct _zend_lazy_object_call {
+	zend_call_mark mark;
+	zend_async_once_t once;
+	zend_object *obj;
+	/* The declared and the dynamic properties to go back to when the initializer fails. While the call is parked
+	 * these are the values it has set. */
+	zval *properties_table;
+	HashTable *properties;
+	uint32_t lazy_flags;
+	bool parked;
+} zend_lazy_object_call;
 
 /* zend_hash dtor_func_t for zend_lazy_objects_store.infos */
 static void zend_lazy_object_info_dtor_func(zval *pElement)
@@ -125,17 +143,6 @@ zval* zend_lazy_object_get_initializer_zv(zend_object *obj)
 	ZEND_ASSERT(!(info->flags & ZEND_LAZY_OBJECT_INITIALIZED));
 
 	return &info->u.initializer.zv;
-}
-
-static zend_fcall_info_cache* zend_lazy_object_get_initializer_fcc(zend_object *obj)
-{
-	ZEND_ASSERT(!zend_lazy_object_initialized(obj));
-
-	zend_lazy_object_info *info = zend_lazy_object_get_info(obj);
-
-	ZEND_ASSERT(!(info->flags & ZEND_LAZY_OBJECT_INITIALIZED));
-
-	return &info->u.initializer.fcc;
 }
 
 zend_object* zend_lazy_object_get_instance(zend_object *obj)
@@ -376,6 +383,7 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 	ZVAL_COPY(&info->u.initializer.zv, initializer_zv);
 	info->flags = flags;
 	info->lazy_properties_count = lazy_properties_count;
+	info->call = NULL;
 	zend_lazy_object_set_info(obj, info);
 
 	return obj;
@@ -384,6 +392,112 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 /**
  * Initialization of lazy objects
  */
+
+static void zend_lazy_object_call_swap(zend_lazy_object_call *call, bool park)
+{
+	zend_object *obj = call->obj;
+	/* The side that holds the lazy state */
+	const zval *lazy_table = park ? call->properties_table : obj->properties_table;
+
+	ZEND_ASSERT(call->parked != park);
+	call->parked = park;
+
+	if (call->properties_table) {
+		for (int i = 0; i < obj->ce->default_properties_count; i++) {
+			/* Whoever writes to a property that was not lazy writes to the object. */
+			if (Z_PROP_FLAG_P(&lazy_table[i]) & IS_PROP_LAZY) {
+				zval tmp;
+				ZVAL_COPY_VALUE_PROP(&tmp, &obj->properties_table[i]);
+				ZVAL_COPY_VALUE_PROP(&obj->properties_table[i], &call->properties_table[i]);
+				ZVAL_COPY_VALUE_PROP(&call->properties_table[i], &tmp);
+			}
+		}
+	}
+
+	HashTable *properties = obj->properties;
+	obj->properties = call->properties;
+	call->properties = properties;
+
+	const uint32_t lazy_flags = OBJ_EXTRA_FLAGS(obj) & (IS_OBJ_LAZY_UNINITIALIZED|IS_OBJ_LAZY_PROXY);
+	OBJ_EXTRA_FLAGS(obj) = (OBJ_EXTRA_FLAGS(obj) & ~lazy_flags) | call->lazy_flags;
+	call->lazy_flags = lazy_flags;
+}
+
+static void zend_lazy_object_call_handler(zend_call_mark *mark, zend_call_mark_event event)
+{
+	zend_lazy_object_call *call = (zend_lazy_object_call *) mark;
+
+	/* One that must not wait may have unparked it. */
+	if (call->parked != (event != ZEND_CALL_MARK_UNPARK)) {
+		zend_lazy_object_call_swap(call, event != ZEND_CALL_MARK_UNPARK);
+	}
+
+	if (event == ZEND_CALL_MARK_ABANDON) {
+		zend_lazy_object_get_info(call->obj)->call = NULL;
+	}
+}
+
+static void zend_lazy_object_call_begin(zend_lazy_object_call *call, zend_object *obj,
+		zend_lazy_object_info *info, zval *properties_table, HashTable *properties)
+{
+	call->obj = obj;
+	call->properties_table = properties_table;
+	call->properties = properties;
+	call->lazy_flags = IS_OBJ_LAZY_UNINITIALIZED
+		| ((info->flags & ZEND_LAZY_OBJECT_STRATEGY_PROXY) ? IS_OBJ_LAZY_PROXY : 0);
+	call->parked = false;
+	info->call = call;
+	ZEND_ASYNC_ONCE_BEGIN(&call->once);
+	zend_call_mark_add(&call->mark, zend_lazy_object_call_handler);
+}
+
+/* From here on the others see the object as it is. ZEND_ASYNC_ONCE_END() resumes those who wait. */
+static void zend_lazy_object_call_end(zend_lazy_object_call *call, zend_lazy_object_info *info)
+{
+	info->call = NULL;
+	zend_call_mark_remove(&call->mark);
+}
+
+ZEND_API bool zend_lazy_object_wait(zend_object *obj)
+{
+	bool result = true;
+
+	if (EXPECTED(!zend_object_is_lazy(obj) || zend_lazy_object_initialized(obj)
+			|| !zend_lazy_object_get_info(obj)->call)) {
+		return true;
+	}
+
+	GC_ADDREF(obj);
+
+	/* Between the end of a call and this coroutine another one may have started the next. */
+	while (zend_object_is_lazy(obj) && !zend_lazy_object_initialized(obj)) {
+		zend_lazy_object_call *call = zend_lazy_object_get_info(obj)->call;
+		if (!call) {
+			break;
+		}
+		if (zend_async_once_wait_fn(&call->once)) {
+			continue;
+		}
+		if (EG(exception)) {
+			result = false;
+			break;
+		}
+		/* The initializer may have ended after all. */
+		if (zend_object_is_lazy(obj) && !zend_lazy_object_initialized(obj)
+				&& (call = zend_lazy_object_get_info(obj)->call)) {
+			zend_lazy_object_call_swap(call, false);
+		}
+		break;
+	}
+
+	if (UNEXPECTED(GC_DELREF(obj) == 0)) {
+		zend_throw_error(NULL, "Lazy object was released during initialization");
+		zend_objects_store_del(obj);
+		return false;
+	}
+
+	return result;
+}
 
 /* Mark object as initialized. Lazy properties are initialized to their default
  * value and the initializer is not called. */
@@ -415,11 +529,12 @@ ZEND_API zend_object *zend_lazy_object_mark_as_initialized(zend_object *obj)
 }
 
 /* Revert initializer effects */
-static void zend_lazy_object_revert_init(zend_object *obj, zval *properties_table_snapshot, HashTable *properties_snapshot)
+static void zend_lazy_object_revert_init(zend_object *obj, zend_lazy_object_call *call)
 {
 	zend_class_entry *ce = obj->ce;
 
 	if (ce->default_properties_count) {
+		zval *properties_table_snapshot = call->properties_table;
 		ZEND_ASSERT(properties_table_snapshot);
 		zval *properties_table = obj->properties_table;
 
@@ -438,21 +553,15 @@ static void zend_lazy_object_revert_init(zend_object *obj, zval *properties_tabl
 			}
 		}
 
+		call->properties_table = NULL;
 		efree(properties_table_snapshot);
 	}
-	if (properties_snapshot) {
-		if (obj->properties != properties_snapshot) {
-			ZEND_ASSERT((GC_FLAGS(properties_snapshot) & IS_ARRAY_IMMUTABLE) || GC_REFCOUNT(properties_snapshot) >= 1);
-			zend_release_properties(obj->properties);
-			obj->properties = properties_snapshot;
-		} else {
-			ZEND_ASSERT((GC_FLAGS(properties_snapshot) & IS_ARRAY_IMMUTABLE) || GC_REFCOUNT(properties_snapshot) > 1);
-			zend_release_properties(properties_snapshot);
-		}
-	} else if (obj->properties) {
+	if (obj->properties) {
 		zend_release_properties(obj->properties);
-		obj->properties = NULL;
 	}
+	/* Read after a destructor may have waited. */
+	obj->properties = call->properties;
+	call->properties = NULL;
 
 	OBJ_EXTRA_FLAGS(obj) |= IS_OBJ_LAZY_UNINITIALIZED;
 }
@@ -517,9 +626,11 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 	HashTable *named_params = NULL;
 	zend_fcall_info_cache *initializer = &info->u.initializer.fcc;
 	zend_object *instance = NULL;
+	zend_lazy_object_call call;
 
 	ZVAL_OBJ(&zobj, obj);
 
+	zend_lazy_object_call_begin(&call, obj, info, properties_table_snapshot, properties_snapshot);
 	zend_call_known_fcc(initializer, &retval, argc, &zobj, named_params);
 
 	if (UNEXPECTED(EG(exception))) {
@@ -548,8 +659,15 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 		goto fail;
 	}
 
-	zend_fcc_dtor(&info->u.initializer.fcc);
-	zval_ptr_dtor(&info->u.initializer.zv);
+	/* A destructor may wait, and the garbage collector run meanwhile. */
+	zend_fcall_info_cache used_fcc = info->u.initializer.fcc;
+	zval used_zv = info->u.initializer.zv;
+	info->u.initializer.fcc = empty_fcall_info_cache;
+	ZVAL_NULL(&info->u.initializer.zv);
+	zend_fcc_dtor(&used_fcc);
+	zval_ptr_dtor(&used_zv);
+
+	zend_lazy_object_call_end(&call, info);
 	info->u.instance = Z_OBJ(retval);
 	info->flags |= ZEND_LAZY_OBJECT_INITIALIZED;
 	OBJ_EXTRA_FLAGS(obj) |= IS_OBJ_LAZY_PROXY;
@@ -580,13 +698,14 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 		efree(properties_table_snapshot);
 	}
 
-	if (properties_snapshot) {
-		zend_release_properties(properties_snapshot);
+	if (call.properties) {
+		zend_release_properties(call.properties);
 	}
 
 	instance = Z_OBJ(retval);
 
 exit:
+	ZEND_ASYNC_ONCE_END(&call.once);
 	if (UNEXPECTED(GC_DELREF(obj) == 0)) {
 		zend_throw_error(NULL, "Lazy object was released during initialization");
 		zend_objects_store_del(obj);
@@ -599,7 +718,8 @@ exit:
 
 fail:
 	OBJ_EXTRA_FLAGS(obj) |= IS_OBJ_LAZY_UNINITIALIZED|IS_OBJ_LAZY_PROXY;
-	zend_lazy_object_revert_init(obj, properties_table_snapshot, properties_snapshot);
+	zend_lazy_object_revert_init(obj, &call);
+	zend_lazy_object_call_end(&call, info);
 	goto exit;
 }
 
@@ -607,6 +727,14 @@ fail:
 ZEND_API zend_object *zend_lazy_object_init(zend_object *obj)
 {
 	ZEND_ASSERT(zend_object_is_lazy(obj));
+
+	if (UNEXPECTED(!zend_lazy_object_wait(obj))) {
+		return NULL;
+	}
+
+	if (!zend_object_is_lazy(obj)) {
+		return obj;
+	}
 
 	/* If obj is an initialized lazy proxy, return the real instance. This
 	 * supports the following pattern:
@@ -637,7 +765,8 @@ ZEND_API zend_object *zend_lazy_object_init(zend_object *obj)
 	/* Prevent object from being released during initialization */
 	GC_ADDREF(obj);
 
-	zend_fcall_info_cache *initializer = zend_lazy_object_get_initializer_fcc(obj);
+	zend_lazy_object_info *info = zend_lazy_object_get_info(obj);
+	zend_fcall_info_cache *initializer = &info->u.initializer.fcc;
 
 	/* Prevent reentrant initialization */
 	OBJ_EXTRA_FLAGS(obj) &= ~IS_OBJ_LAZY_UNINITIALIZED;
@@ -671,22 +800,28 @@ ZEND_API zend_object *zend_lazy_object_init(zend_object *obj)
 	zval zobj;
 	HashTable *named_params = NULL;
 	zend_object *instance = NULL;
+	zend_lazy_object_call call;
 
 	ZVAL_OBJ(&zobj, obj);
 
+	zend_lazy_object_call_begin(&call, obj, info, properties_table_snapshot, properties_snapshot);
 	zend_call_known_fcc(initializer, &retval, argc, &zobj, named_params);
 
 	if (EG(exception)) {
-		zend_lazy_object_revert_init(obj, properties_table_snapshot, properties_snapshot);
+		zend_lazy_object_revert_init(obj, &call);
+		zend_lazy_object_call_end(&call, info);
 		goto exit;
 	}
 
 	if (Z_TYPE(retval) != IS_NULL) {
-		zend_lazy_object_revert_init(obj, properties_table_snapshot, properties_snapshot);
+		zend_lazy_object_revert_init(obj, &call);
+		zend_lazy_object_call_end(&call, info);
 		zval_ptr_dtor(&retval);
 		zend_type_error("Lazy object initializer must return NULL or no value");
 		goto exit;
 	}
+
+	zend_lazy_object_call_end(&call, info);
 
 	if (properties_table_snapshot) {
 		for (int i = 0; i < obj->ce->default_properties_count; i++) {
@@ -699,8 +834,8 @@ ZEND_API zend_object *zend_lazy_object_init(zend_object *obj)
 		efree(properties_table_snapshot);
 	}
 
-	if (properties_snapshot) {
-		zend_release_properties(properties_snapshot);
+	if (call.properties) {
+		zend_release_properties(call.properties);
 	}
 
 	/* Must be very last in this function, for the
@@ -710,6 +845,7 @@ ZEND_API zend_object *zend_lazy_object_init(zend_object *obj)
 	instance = obj;
 
 exit:
+	ZEND_ASYNC_ONCE_END(&call.once);
 	if (UNEXPECTED(GC_DELREF(obj) == 0)) {
 		zend_throw_error(NULL, "Lazy object was released during initialization");
 		zend_objects_store_del(obj);
