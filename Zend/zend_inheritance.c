@@ -18,6 +18,7 @@
 
 #include "zend.h"
 #include "zend_API.h"
+#include "zend_async_API.h"
 #include "zend_compile.h"
 #include "zend_execute.h"
 #include "zend_inheritance.h"
@@ -3559,6 +3560,22 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 
 	SET_ALLOCA_FLAG(use_heap);
 	ZEND_ASSERT(!(ce->ce_flags & ZEND_ACC_LINKED));
+
+	/* The declaration of a named class can be bound once. That of an anonymous class runs any
+	 * number of times, so another coroutine may be linking the same one and wait meanwhile. */
+	if ((ce->ce_flags & ZEND_ACC_ANON_CLASS) && zend_async_class_link_wait_fn != NULL) {
+		while (!(ce->ce_flags & ZEND_ACC_LINKED) && zend_async_class_link_wait_fn(key)) {
+			/* Linking may have put a copy in its place. */
+			ce = Z_CE_P(zend_hash_find_known_hash(EG(class_table), key));
+		}
+		if (UNEXPECTED(EG(exception))) {
+			return NULL;
+		}
+		if (ce->ce_flags & ZEND_ACC_LINKED) {
+			return ce;
+		}
+		is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
+	}
 
 	if (ce->parent_name) {
 		parent = zend_fetch_class_by_name(

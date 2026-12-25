@@ -1503,6 +1503,11 @@ static zend_result update_property(zval *val, const zend_property_info *prop_inf
 			zval_ptr_dtor(&tmp);
 			return FAILURE;
 		}
+		if (UNEXPECTED(Z_TYPE_P(val) != IS_CONSTANT_AST)) {
+			/* Another coroutine has set it meanwhile, and the script may have written to it. */
+			zval_ptr_dtor(&tmp);
+			return SUCCESS;
+		}
 		zval_ptr_dtor(val);
 		ZVAL_COPY_VALUE(val, &tmp);
 		return SUCCESS;
@@ -1662,6 +1667,11 @@ ZEND_API zend_result zend_update_class_constants(zend_class_entry *class_type) /
 				}
 			} ZEND_HASH_FOREACH_END();
 		}
+	}
+
+	if (UNEXPECTED((uses_mutable_data ? mutable_data->ce_flags : class_type->ce_flags) & ZEND_ACC_CONSTANTS_UPDATED)) {
+		/* Another coroutine has done the same while an autoloader waited here. */
+		return SUCCESS;
 	}
 
 	if (class_type->type == ZEND_USER_CLASS && class_type->ce_flags & ZEND_ACC_ENUM && class_type->enum_backing_type != IS_UNDEF) {
