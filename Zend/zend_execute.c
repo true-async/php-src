@@ -5388,11 +5388,19 @@ static void zend_once_file_wait(const zval *state)
 	}
 
 	zend_once_file *file = Z_PTR_P(state);
-	/* Without a coroutine it was the main flow that began the file, before there was any other: they all come from
-	 * the file itself, which may be the whole program. After a bailout the file does not end. */
-	if (file->once.coroutine != NULL && !CG(unclean_shutdown)) {
-		zend_async_once_wait_fn(&file->once);
+	/* After a bailout the file does not end. Without a coroutine it was the main flow that began the file, before
+	 * there was any other: they all come from the file itself, which may be the whole program. */
+	if (CG(unclean_shutdown) || file->once.coroutine == NULL) {
+		return;
 	}
+
+	/* The same for a coroutine that the file has started. */
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	if (coroutine && coroutine->filename && zend_string_equals(coroutine->filename, file->path)) {
+		return;
+	}
+
+	zend_async_once_wait_fn(&file->once);
 }
 
 static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const zval *inc_filename_zv, int type) /* {{{ */
