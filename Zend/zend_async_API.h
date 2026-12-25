@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.29.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.30.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 29
+#define ZEND_ASYNC_API_VERSION_MINOR 30
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -2405,6 +2405,18 @@ ZEND_API extern zend_async_before_fork_t zend_async_before_fork_fn;
 ZEND_API extern zend_async_after_fork_child_t zend_async_after_fork_child_fn;
 ZEND_API void zend_async_fork_register(zend_async_before_fork_t before_fork_fn,
 		zend_async_after_fork_child_t after_fork_child_fn);
+
+/* Class loading, since ABI 0.30 */
+/**
+ * If another coroutine is linking the class, waits until it stops waiting there and returns true:
+ * the caller looks the class up again. Returns false when it is this coroutine or none that links
+ * the class, when the current one cannot wait or was cancelled, and when waiting would never end
+ * because the other one waits for this one. NULL without a scheduler.
+ *
+ * @param key The key of the class in EG(class_table)
+ */
+typedef bool (*zend_async_class_link_wait_t)(const zend_string *key);
+ZEND_API extern zend_async_class_link_wait_t zend_async_class_link_wait_fn;
 
 /* GROUP API */
 ZEND_API extern zend_async_new_group_t zend_async_new_group_fn;
