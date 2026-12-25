@@ -21,6 +21,7 @@
 #include "php.h"
 #include "php_string.h"
 #include "php_var.h"
+#include "zend_call_marks.h"
 #include "zend_lazy_objects.h"
 #include "zend_smart_str.h"
 #include "basic_functions.h"
@@ -122,6 +123,7 @@ PHPAPI void php_var_dump(zval *struc, int level) /* {{{ */
 	zend_string *key;
 	zval *val;
 	uint32_t count;
+	zend_call_mark mark;
 
 	if (level > 1) {
 		php_printf("%*c", level - 1, ' ');
@@ -157,7 +159,7 @@ again:
 					return;
 				}
 				GC_ADDREF(myht);
-				GC_PROTECT_RECURSION(myht);
+				zend_call_mark_protect(&mark, (zend_refcounted *) myht);
 			}
 			count = zend_hash_num_elements(myht);
 			php_printf("%sarray(%d) {\n", COMMON, count);
@@ -165,7 +167,7 @@ again:
 				php_array_element_dump(val, num, key, level);
 			} ZEND_HASH_FOREACH_END();
 			if (!(GC_FLAGS(myht) & GC_IMMUTABLE)) {
-				GC_UNPROTECT_RECURSION(myht);
+				zend_call_mark_unset(&mark);
 				GC_DTOR_NO_REF(myht);
 			}
 			if (level > 1) {
@@ -186,7 +188,7 @@ again:
 				PUTS("*RECURSION*\n");
 				return;
 			}
-			ZEND_GUARD_OR_GC_PROTECT_RECURSION(guard, DEBUG, zobj);
+			ZEND_CALL_MARK_GUARD_OR_GC(&mark, guard, DEBUG, zobj);
 
 			myht = zend_get_properties_for(struc, ZEND_PROP_PURPOSE_DEBUG);
 			if (ce->ce_flags & ZEND_ACC_ENUM) {
@@ -225,7 +227,7 @@ again:
 				php_printf("%*c", level-1, ' ');
 			}
 			PUTS("}\n");
-			ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, DEBUG, zobj);
+			zend_call_mark_unset(&mark);
 			break;
 		}
 		case IS_RESOURCE: {
@@ -329,6 +331,7 @@ PHPAPI void php_debug_zval_dump(zval *struc, int level) /* {{{ */
 	zend_string *key;
 	zval *val;
 	uint32_t count;
+	zend_call_mark mark;
 	char *packed;
 
 	if (level > 1) {
@@ -368,7 +371,7 @@ PHPAPI void php_debug_zval_dump(zval *struc, int level) /* {{{ */
 				return;
 			}
 			GC_ADDREF(myht);
-			GC_PROTECT_RECURSION(myht);
+			zend_call_mark_protect(&mark, (zend_refcounted *) myht);
 		}
 		count = zend_hash_num_elements(myht);
 		packed = HT_IS_PACKED(myht) ? "packed " : "";
@@ -382,7 +385,7 @@ PHPAPI void php_debug_zval_dump(zval *struc, int level) /* {{{ */
 			zval_array_element_dump(val, index, key, level);
 		} ZEND_HASH_FOREACH_END();
 		if (!(GC_FLAGS(myht) & GC_IMMUTABLE)) {
-			GC_UNPROTECT_RECURSION(myht);
+			zend_call_mark_unset(&mark);
 			GC_DTOR_NO_REF(myht);
 		}
 		if (level > 1) {
@@ -401,7 +404,7 @@ PHPAPI void php_debug_zval_dump(zval *struc, int level) /* {{{ */
 			PUTS("*RECURSION*\n");
 			return;
 		}
-		ZEND_GUARD_OR_GC_PROTECT_RECURSION(guard, DEBUG, zobj);
+		ZEND_CALL_MARK_GUARD_OR_GC(&mark, guard, DEBUG, zobj);
 
 		myht = zend_get_properties_for(struc, ZEND_PROP_PURPOSE_DEBUG);
 		class_name = Z_OBJ_HANDLER_P(struc, get_class_name)(Z_OBJ_P(struc));
@@ -430,7 +433,7 @@ PHPAPI void php_debug_zval_dump(zval *struc, int level) /* {{{ */
 			php_printf("%*c", level - 1, ' ');
 		}
 		PUTS("}\n");
-		ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, DEBUG, zobj);
+		zend_call_mark_unset(&mark);
 		break;
 	}
 	case IS_RESOURCE: {
@@ -543,6 +546,7 @@ PHPAPI zend_result php_var_export_ex(zval *struc, int level, smart_str *buf) /* 
 	zend_ulong index;
 	zend_string *key;
 	zval *val;
+	zend_call_mark mark;
 
 #ifdef ZEND_CHECK_STACK_LIMIT
 	if (UNEXPECTED(zend_call_stack_overflowed(EG(stack_limit)))) {
@@ -596,7 +600,7 @@ again:
 					return SUCCESS;
 				}
 				GC_ADDREF(myht);
-				GC_PROTECT_RECURSION(myht);
+				zend_call_mark_protect(&mark, (zend_refcounted *) myht);
 			}
 			if (level > 1) {
 				smart_str_appendc(buf, '\n');
@@ -606,14 +610,14 @@ again:
 			ZEND_HASH_FOREACH_KEY_VAL(myht, index, key, val) {
 				if (php_array_element_export(val, index, key, level, buf) == FAILURE) {
 					if (!(GC_FLAGS(myht) & GC_IMMUTABLE)) {
-						GC_UNPROTECT_RECURSION(myht);
+						zend_call_mark_unset(&mark);
 						GC_DELREF(myht);
 					}
 					return FAILURE;
 				}
 			} ZEND_HASH_FOREACH_END();
 			if (!(GC_FLAGS(myht) & GC_IMMUTABLE)) {
-				GC_UNPROTECT_RECURSION(myht);
+				zend_call_mark_unset(&mark);
 				GC_DELREF(myht);
 			}
 			if (level > 1) {
@@ -635,10 +639,10 @@ again:
 				zend_error(E_WARNING, "var_export does not handle circular references");
 				return SUCCESS;
 			}
-			ZEND_GUARD_OR_GC_PROTECT_RECURSION(guard, EXPORT, zobj);
+			ZEND_CALL_MARK_GUARD_OR_GC(&mark, guard, EXPORT, zobj);
 			myht = zend_get_properties_for(struc, ZEND_PROP_PURPOSE_VAR_EXPORT);
 			if (UNEXPECTED(EG(exception))) {
-				ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, EXPORT, zobj);
+				zend_call_mark_unset(&mark);
 				zend_release_properties(myht);
 				return FAILURE;
 			}
@@ -681,7 +685,7 @@ again:
 							val = zend_read_property_ex(prop_info->ce, zobj, unmangled_name, /* silent */ true, &tmp);
 							zend_string_release_ex(unmangled_name, false);
 							if (EG(exception)) {
-								ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, EXPORT, zobj);
+								zend_call_mark_unset(&mark);
 								zend_release_properties(myht);
 								return FAILURE;
 							}
@@ -691,7 +695,7 @@ again:
 							zval_ptr_dtor(val);
 						}
 						if (UNEXPECTED(result == FAILURE)) {
-							ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, EXPORT, zobj);
+							zend_call_mark_unset(&mark);
 							zend_release_properties(myht);
 							return FAILURE;
 						}
@@ -699,7 +703,7 @@ again:
 				}
 				zend_release_properties(myht);
 			}
-			ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, EXPORT, zobj);
+			zend_call_mark_unset(&mark);
 			if (level > 1 && !is_enum) {
 				buffer_append_spaces(buf, level - 1);
 			}

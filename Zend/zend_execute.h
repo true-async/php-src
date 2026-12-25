@@ -46,6 +46,8 @@ ZEND_API void zend_init_func_execute_data(zend_execute_data *execute_data, zend_
 ZEND_API void zend_init_code_execute_data(zend_execute_data *execute_data, zend_op_array *op_array, zval *return_value);
 ZEND_API void zend_execute(zend_op_array *op_array, zval *return_value);
 ZEND_API void execute_ex(zend_execute_data *execute_data);
+/* The op_array of a file of include_once is destroyed: other coroutines need not wait for the file any more. */
+void zend_once_file_end(zend_op_array *op_array);
 ZEND_API void execute_internal(zend_execute_data *execute_data, zval *return_value);
 ZEND_API bool zend_is_valid_class_name(const zend_string *name);
 ZEND_API zend_class_entry *zend_lookup_class(zend_string *name);

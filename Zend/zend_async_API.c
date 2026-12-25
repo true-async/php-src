@@ -14,6 +14,7 @@
   +----------------------------------------------------------------------+
 */
 #include "zend_async_API.h"
+#include "zend_call_marks.h"
 #include "zend_exceptions.h"
 
 #ifdef ZTS
@@ -194,6 +195,9 @@ zend_async_engine_shutdown_t zend_async_engine_shutdown_fn = bool_stub;
 zend_async_before_fork_t zend_async_before_fork_fn = NULL;
 zend_async_after_fork_child_t zend_async_after_fork_child_fn = NULL;
 zend_async_class_link_wait_t zend_async_class_link_wait_fn = NULL;
+zend_async_hold_cancellation_t zend_async_hold_cancellation_fn = NULL;
+zend_async_once_wait_t zend_async_once_wait_fn = NULL;
+zend_async_once_end_t zend_async_once_end_fn = NULL;
 zend_async_get_coroutines_t zend_async_get_coroutines_fn = get_coroutines_stub;
 zend_async_add_microtask_t zend_async_add_microtask_fn = add_microtask_stub;
 zend_async_get_awaiting_info_t zend_async_get_awaiting_info_fn = get_awaiting_info_stub;
@@ -2166,3 +2170,50 @@ ZEND_API void zend_fcall_release(zend_fcall_t *fcall)
 	efree(fcall);
 }
 
+
+#define ZEND_GUARD_PROPERTY_CALL_MASK \
+	(ZEND_GUARD_PROPERTY_GET | ZEND_GUARD_PROPERTY_SET | ZEND_GUARD_PROPERTY_UNSET | ZEND_GUARD_PROPERTY_ISSET)
+
+static void zend_call_marks_take_off(zend_call_mark_event event)
+{
+	for (zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL) {
+			mark->handler(mark, event);
+			continue;
+		}
+
+		*mark->flags &= ~mark->mask;
+
+		/* zend_get_property_guard() gives a guard without flags to another property. */
+		if (mark->mask & ZEND_GUARD_PROPERTY_CALL_MASK) {
+			*mark->flags |= ZEND_GUARD_PROPERTY_PARKED;
+		}
+	}
+
+	EG(call_marks) = NULL;
+}
+
+ZEND_API void zend_call_marks_park(void)
+{
+	zend_call_marks_take_off(ZEND_CALL_MARK_PARK);
+}
+
+ZEND_API void zend_call_marks_abandon(void)
+{
+	zend_call_marks_take_off(ZEND_CALL_MARK_ABANDON);
+}
+
+ZEND_API void zend_call_marks_unpark(zend_call_mark *marks)
+{
+	ZEND_ASSERT(EG(call_marks) == NULL);
+
+	for (zend_call_mark *mark = marks; mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL) {
+			mark->handler(mark, ZEND_CALL_MARK_UNPARK);
+		} else {
+			*mark->flags |= mark->mask;
+		}
+	}
+
+	EG(call_marks) = marks;
+}

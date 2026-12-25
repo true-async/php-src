@@ -23,6 +23,7 @@
 #include "php_json.h"
 #include "php_json_encoder.h"
 #include "zend_portability.h"
+#include "zend_call_marks.h"
 #include <zend_exceptions.h>
 #include "zend_enum.h"
 #include "zend_property_hooks.h"
@@ -91,17 +92,18 @@ static inline void php_json_encode_double(smart_str *buf, double d, int options)
 }
 /* }}} */
 
+/* Both use the zend_call_mark `mark` of the caller. */
 #define PHP_JSON_HASH_PROTECT_RECURSION(_tmp_ht) \
 	do { \
-		if (_tmp_ht) { \
-			GC_TRY_PROTECT_RECURSION(_tmp_ht); \
+		if (_tmp_ht && !(GC_FLAGS(_tmp_ht) & GC_IMMUTABLE)) { \
+			zend_call_mark_protect(&mark, (zend_refcounted *) _tmp_ht); \
 		} \
 	} while (0)
 
 #define PHP_JSON_HASH_UNPROTECT_RECURSION(_tmp_ht) \
 	do { \
-		if (_tmp_ht) { \
-			GC_TRY_UNPROTECT_RECURSION(_tmp_ht); \
+		if (_tmp_ht && !(GC_FLAGS(_tmp_ht) & GC_IMMUTABLE)) { \
+			zend_call_mark_unset(&mark); \
 		} \
 	} while (0)
 
@@ -110,6 +112,7 @@ static zend_result php_json_encode_array(smart_str *buf, zval *val, int options,
 	bool encode_as_object = options & PHP_JSON_FORCE_OBJECT;
 	HashTable *myht, *prop_ht;
 	zend_refcounted *recursion_rc;
+	zend_call_mark mark;
 
 	if (php_json_check_stack_limit()) {
 		encoder->error_code = PHP_JSON_ERROR_DEPTH;
@@ -595,7 +598,8 @@ static zend_result php_json_encode_serializable_object(smart_str *buf, zend_obje
 		return FAILURE;
 	}
 
-	ZEND_GUARD_PROTECT_RECURSION(guard, JSON);
+	zend_call_mark mark;
+	zend_call_mark_set(&mark, guard, ZEND_GUARD_RECURSION_JSON);
 
 	/* jsonSerialize() may drop the last reference to the object, e.g. by
 	 * nulling a reference that aliases the encoded array slot; keep it alive
@@ -610,19 +614,19 @@ static zend_result php_json_encode_serializable_object(smart_str *buf, zend_obje
 		if (options & PHP_JSON_PARTIAL_OUTPUT_ON_ERROR) {
 			smart_str_appendl(buf, "null", 4);
 		}
-		ZEND_GUARD_UNPROTECT_RECURSION(guard, JSON);
+		zend_call_mark_unset(&mark);
 		OBJ_RELEASE(obj);
 		return FAILURE;
 	}
 
 	if (Z_TYPE(retval) == IS_OBJECT && Z_OBJ(retval) == obj) {
 		/* Handle the case where jsonSerialize does: return $this; by going straight to encode array */
-		ZEND_GUARD_UNPROTECT_RECURSION(guard, JSON);
+		zend_call_mark_unset(&mark);
 		return_code = php_json_encode_array(buf, &retval, options, encoder);
 	} else {
 		/* All other types, encode as normal */
 		return_code = php_json_encode_zval(buf, &retval, options, encoder);
-		ZEND_GUARD_UNPROTECT_RECURSION(guard, JSON);
+		zend_call_mark_unset(&mark);
 	}
 
 	zval_ptr_dtor(&retval);

@@ -27,6 +27,7 @@
 #include "zend_API.h"
 #include "zend_exceptions.h"
 #include "zend_builtin_functions.h"
+#include "zend_call_marks.h"
 #include "zend_ini.h"
 #include "zend_vm.h"
 #include "zend_dtrace.h"
@@ -490,6 +491,8 @@ ZEND_API size_t zend_print_zval(zval *expr, int indent) /* {{{ */
 
 void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 {
+	zend_call_mark mark;
+
 	switch (Z_TYPE_P(expr)) {
 		case IS_ARRAY:
 			smart_str_appends(buf, "Array (");
@@ -498,11 +501,13 @@ void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 					smart_str_appends(buf, " *RECURSION*");
 					return;
 				}
-				GC_PROTECT_RECURSION(Z_ARRVAL_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 			}
 			print_flat_hash(buf, Z_ARRVAL_P(expr));
 			smart_str_appendc(buf, ')');
-			GC_TRY_UNPROTECT_RECURSION(Z_ARRVAL_P(expr));
+			if (!(GC_FLAGS(Z_ARRVAL_P(expr)) & GC_IMMUTABLE)) {
+				zend_call_mark_unset(&mark);
+			}
 			break;
 		case IS_OBJECT:
 		{
@@ -519,9 +524,9 @@ void zend_print_flat_zval_r_to_buf(smart_str *buf, zval *expr) /* {{{ */
 
 			properties = Z_OBJPROP_P(expr);
 			if (properties) {
-				GC_PROTECT_RECURSION(Z_OBJ_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 				print_flat_hash(buf, properties);
-				GC_UNPROTECT_RECURSION(Z_OBJ_P(expr));
+				zend_call_mark_unset(&mark);
 			}
 			smart_str_appendc(buf, ')');
 			break;
@@ -554,6 +559,8 @@ ZEND_API void zend_print_flat_zval_r(zval *expr)
 
 static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* {{{ */
 {
+	zend_call_mark mark;
+
 	switch (Z_TYPE_P(expr)) {
 		case IS_ARRAY:
 			smart_str_appends(buf, "Array\n");
@@ -562,10 +569,12 @@ static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* 
 					smart_str_appends(buf, " *RECURSION*");
 					return;
 				}
-				GC_PROTECT_RECURSION(Z_ARRVAL_P(expr));
+				zend_call_mark_protect(&mark, Z_COUNTED_P(expr));
 			}
 			print_hash(buf, Z_ARRVAL_P(expr), indent, false);
-			GC_TRY_UNPROTECT_RECURSION(Z_ARRVAL_P(expr));
+			if (!(GC_FLAGS(Z_ARRVAL_P(expr)) & GC_IMMUTABLE)) {
+				zend_call_mark_unset(&mark);
+			}
 			break;
 		case IS_OBJECT:
 			{
@@ -599,9 +608,9 @@ static void zend_print_zval_r_to_buf(smart_str *buf, zval *expr, int indent) /* 
 					break;
 				}
 
-				ZEND_GUARD_OR_GC_PROTECT_RECURSION(guard, DEBUG, zobj);
+				ZEND_CALL_MARK_GUARD_OR_GC(&mark, guard, DEBUG, zobj);
 				print_hash(buf, properties, indent, true);
-				ZEND_GUARD_OR_GC_UNPROTECT_RECURSION(guard, DEBUG, zobj);
+				zend_call_mark_unset(&mark);
 
 				zend_release_properties(properties);
 				break;
@@ -865,6 +874,7 @@ static void executor_globals_ctor(zend_executor_globals *executor_globals) /* {{
 	executor_globals->strtod_state.p5s = NULL;
 	executor_globals->strtod_state.result = NULL;
 	memset(&executor_globals->delayed_oom, 0, sizeof(executor_globals->delayed_oom));
+	executor_globals->call_marks = NULL;
 }
 /* }}} */
 
@@ -1291,6 +1301,11 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 	CG(in_compilation) = 0;
 	CG(memoize_mode) = 0;
 	EG(current_execute_data) = NULL;
+	if (UNEXPECTED(ZEND_ASYNC_IS_ACTIVE)) {
+		/* The calls do not return. Shutdown functions still run and may meet the data. */
+		zend_call_marks_abandon();
+	}
+	EG(call_marks) = NULL;
 	LONGJMP(*EG(bailout), FAILURE);
 }
 /* }}} */
@@ -1464,6 +1479,50 @@ ZEND_API zval *zend_get_configuration_directive(zend_string *name) /* {{{ */
 		} \
 	} while (0)
 
+/* A user handler is taken off while it runs, so that an error in it goes the standard way. While its coroutine
+ * waits it is on again for the others. */
+typedef struct {
+	zend_call_mark mark;
+	/* The error handler to put back when the call ends. The exception handler lies on its stack meanwhile. */
+	zval next;
+	bool parked;
+} zend_user_handler_call;
+
+static void zend_error_handler_call_event(zend_call_mark *mark, zend_call_mark_event event)
+{
+	zend_user_handler_call *call = (zend_user_handler_call *) mark;
+	zval *handler = &EG(user_error_handler);
+
+	if (event != ZEND_CALL_MARK_UNPARK) {
+		/* The handler may have set another one. */
+		call->parked = Z_ISUNDEF_P(handler);
+		if (call->parked) {
+			ZVAL_COPY_VALUE(handler, &call->next);
+		}
+	} else if (call->parked) {
+		ZVAL_COPY_VALUE(&call->next, handler);
+		ZVAL_UNDEF(handler);
+	}
+}
+
+static void zend_exception_handler_call_event(zend_call_mark *mark, zend_call_mark_event event)
+{
+	zend_user_handler_call *call = (zend_user_handler_call *) mark;
+	zval *handler = &EG(user_exception_handler);
+
+	if (event != ZEND_CALL_MARK_UNPARK) {
+		zval *next = zend_stack_top(&EG(user_exception_handlers));
+		call->parked = Z_ISUNDEF_P(handler) && next;
+		if (call->parked) {
+			ZVAL_COPY_VALUE(handler, next);
+			zend_stack_del_top(&EG(user_exception_handlers));
+		}
+	} else if (call->parked) {
+		zend_stack_push(&EG(user_exception_handlers), handler);
+		ZVAL_UNDEF(handler);
+	}
+}
+
 ZEND_API ZEND_COLD void zend_error_zstr_at(
 		int orig_type, zend_string *error_filename, uint32_t error_lineno, zend_string *message)
 {
@@ -1591,8 +1650,12 @@ ZEND_API ZEND_COLD void zend_error_zstr_at(
 
 			ZVAL_LONG(&params[3], error_lineno);
 
-			ZVAL_COPY_VALUE(&orig_user_error_handler, &EG(user_error_handler));
+			/* The reference keeps the handler while it runs: another coroutine may replace it. */
+			ZVAL_COPY(&orig_user_error_handler, &EG(user_error_handler));
+			zend_user_handler_call handler_call;
+			ZVAL_COPY_VALUE(&handler_call.next, &EG(user_error_handler));
 			ZVAL_UNDEF(&EG(user_error_handler));
+			zend_call_mark_add(&handler_call.mark, zend_error_handler_call_event);
 
 			/* User error handler may include() additional PHP files.
 			 * If an error was generated during compilation PHP will compile
@@ -1641,11 +1704,13 @@ ZEND_API ZEND_COLD void zend_error_zstr_at(
 			zval_ptr_dtor(&params[2]);
 			zval_ptr_dtor(&params[1]);
 
+			zend_call_mark_remove(&handler_call.mark);
 			if (Z_TYPE(EG(user_error_handler)) == IS_UNDEF) {
-				ZVAL_COPY_VALUE(&EG(user_error_handler), &orig_user_error_handler);
+				ZVAL_COPY_VALUE(&EG(user_error_handler), &handler_call.next);
 			} else {
-				zval_ptr_dtor(&orig_user_error_handler);
+				zval_ptr_dtor(&handler_call.next);
 			}
+			zval_ptr_dtor(&orig_user_error_handler);
 			break;
 	}
 
@@ -1975,6 +2040,11 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 	zend_stack_push(&EG(user_exception_handlers), &orig_user_exception_handler);
 	ZVAL_UNDEF(&EG(user_exception_handler));
 
+	/* The reference keeps the handler while it runs: another coroutine may replace it. */
+	Z_TRY_ADDREF(orig_user_exception_handler);
+	zend_user_handler_call handler_call;
+	zend_call_mark_add(&handler_call.mark, zend_exception_handler_call_event);
+
 	if (call_user_function(CG(function_table), NULL, &orig_user_exception_handler, &retval2, 1, params) == SUCCESS) {
 		zval_ptr_dtor(&retval2);
 		if (EG(exception)) {
@@ -1986,6 +2056,8 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 		EG(exception) = old_exception;
 	}
 
+	zend_call_mark_remove(&handler_call.mark);
+
 	if (Z_TYPE(EG(user_exception_handler)) == IS_UNDEF) {
 		zval *tmp = zend_stack_top(&EG(user_exception_handlers));
 		if (tmp) {
@@ -1993,6 +2065,7 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 			zend_stack_del_top(&EG(user_exception_handlers));
 		}
 	}
+	zval_ptr_dtor(&orig_user_exception_handler);
 } /* }}} */
 
 ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handle *file_handle)

@@ -46,6 +46,7 @@
 #include "zend_generators.h"
 #include "zend_extensions.h"
 #include "zend_builtin_functions.h"
+#include "zend_call_marks.h"
 #include "zend_smart_str.h"
 #include "zend_enum.h"
 #include "zend_fibers.h"
@@ -5151,6 +5152,9 @@ void reflection_class_new_lazy(INTERNAL_FUNCTION_PARAMETERS,
 	}
 
 	if (is_reset) {
+		if (!zend_lazy_object_wait(obj)) {
+			RETURN_THROWS();
+		}
 		if (zend_object_is_lazy(obj) && !zend_lazy_object_initialized(obj)) {
 			zend_throw_exception_ex(reflection_exception_ptr, 0, "Object is already lazy");
 			RETURN_THROWS();
@@ -5266,6 +5270,10 @@ ZEND_METHOD(ReflectionClass, markLazyObjectAsInitialized)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_OBJ_OF_CLASS(object, ce)
 	ZEND_PARSE_PARAMETERS_END();
+
+	if (!zend_lazy_object_wait(object)) {
+		RETURN_THROWS();
+	}
 
 	if (zend_object_is_lazy(object)
 			&& !zend_lazy_object_initialized(object)) {
@@ -6158,6 +6166,10 @@ PHPAPI void zend_reflection_property_set_raw_value_without_lazy_initialization(
 		void *cache_slot[3], const zend_class_entry *scope,
 		zend_object *object, zval *value)
 {
+	if (!zend_lazy_object_wait(object)) {
+		return;
+	}
+
 	while (zend_object_is_lazy_proxy(object)
 			&& zend_lazy_object_initialized(object)) {
 		object = zend_lazy_object_get_instance(object);
@@ -6230,6 +6242,10 @@ ZEND_METHOD(ReflectionProperty, skipLazyInitialization)
 	ZEND_PARSE_PARAMETERS_START(1, 1) {
 		Z_PARAM_OBJ_OF_CLASS(object, intern->ce)
 	} ZEND_PARSE_PARAMETERS_END();
+
+	if (!zend_lazy_object_wait(object)) {
+		RETURN_THROWS();
+	}
 
 	while (zend_object_is_lazy_proxy(object)
 			&& zend_lazy_object_initialized(object)) {
@@ -6725,8 +6741,9 @@ handle_magic_get:
 			if (obj && ce->__isset) {
 				uint32_t *guard = zend_get_property_guard(obj, ref->unmangled_name);
 				if (!((*guard) & ZEND_GUARD_PROPERTY_ISSET)) {
+					zend_call_mark mark;
 					GC_ADDREF(obj);
-					*guard |= ZEND_GUARD_PROPERTY_ISSET;
+					zend_call_mark_set(&mark, guard, ZEND_GUARD_PROPERTY_ISSET);
 					zval member;
 					ZVAL_STR(&member, ref->unmangled_name);
 					zend_call_known_instance_method_with_1_params(ce->__isset, obj, return_value, &member);
@@ -6735,7 +6752,7 @@ handle_magic_get:
 						zend_unwrap_reference(return_value);
 					}
 
-					*guard &= ~ZEND_GUARD_PROPERTY_ISSET;
+					zend_call_mark_unset(&mark);
 					OBJ_RELEASE(obj);
 					return;
 				}

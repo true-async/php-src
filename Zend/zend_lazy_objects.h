@@ -62,6 +62,10 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 		zend_fcall_info_cache *initializer_fcc, zend_lazy_object_flags_t flags);
 ZEND_API zend_object *zend_lazy_object_init(zend_object *obj);
 ZEND_API zend_object *zend_lazy_object_mark_as_initialized(zend_object *obj);
+/* If another coroutine is initializing the object, waits until it stops, whether the object is initialized then
+ * or still lazy. When it cannot wait the object is as its initializer has left it, and not lazy. Returns false if
+ * the coroutine was cancelled, with an exception. */
+ZEND_API bool zend_lazy_object_wait(zend_object *obj);
 
 void zend_lazy_objects_init(zend_lazy_objects_store *store);
 void zend_lazy_objects_destroy(zend_lazy_objects_store *store);

@@ -2418,6 +2418,54 @@ ZEND_API void zend_async_fork_register(zend_async_before_fork_t before_fork_fn,
 typedef bool (*zend_async_class_link_wait_t)(const zend_string *key);
 ZEND_API extern zend_async_class_link_wait_t zend_async_class_link_wait_fn;
 
+/**
+ * With true, keeps a cancellation from the current coroutine while it does what an exception must not
+ * interrupt, and returns whether it does: not when something else keeps it already, or without a
+ * coroutine. If it returned true, a call with false follows, which throws the cancellation that has
+ * come meanwhile. NULL without a scheduler.
+ */
+typedef bool (*zend_async_hold_cancellation_t)(bool hold);
+ZEND_API extern zend_async_hold_cancellation_t zend_async_hold_cancellation_fn;
+
+/* Work done once for all coroutines, since ABI 0.30 */
+
+/**
+ * Work that one coroutine does and others need finished, such as the initialization of a lazy
+ * object. It is a part of what the work keeps about itself, and lives as long as the work.
+ */
+typedef struct {
+	/* The coroutine at work, NULL for the main flow while there is no scheduler. */
+	zend_coroutine_t *coroutine;
+	/* Belongs to the scheduler, NULL while nobody waits. */
+	zend_async_event_t *ended;
+} zend_async_once_t;
+
+/**
+ * Waits until the work of another coroutine ends, well or not, and returns true: the caller looks at
+ * the result again, and `once` may be gone. Returns false when the current coroutine must go on as
+ * in a recursion: the work is its own, it cannot wait, waiting would never end because the other one
+ * waits for this one, one of the two is a Fiber, or it was cancelled, which leaves an exception.
+ * NULL without a scheduler.
+ */
+typedef bool (*zend_async_once_wait_t)(zend_async_once_t *once);
+/** The work is over: resumes those who wait. Called only if `ended` is set. */
+typedef void (*zend_async_once_end_t)(zend_async_once_t *once);
+ZEND_API extern zend_async_once_wait_t zend_async_once_wait_fn;
+ZEND_API extern zend_async_once_end_t zend_async_once_end_fn;
+
+#define ZEND_ASYNC_ONCE_BEGIN(once) \
+	do { \
+		(once)->coroutine = ZEND_ASYNC_CURRENT_COROUTINE; \
+		(once)->ended = NULL; \
+	} while (0)
+
+#define ZEND_ASYNC_ONCE_END(once) \
+	do { \
+		if (UNEXPECTED((once)->ended != NULL)) { \
+			zend_async_once_end_fn(once); \
+		} \
+	} while (0)
+
 /* GROUP API */
 ZEND_API extern zend_async_new_group_t zend_async_new_group_fn;
 
