@@ -2122,6 +2122,14 @@ ZEND_API bool zend_async_add_main_coroutine_start_handler(zend_coroutine_switch_
 	return true;
 }
 
+ZEND_API bool zend_async_is_main_cancelled(void)
+{
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	return coroutine != NULL && ZEND_COROUTINE_IS_CANCELLED(coroutine) && EG(exception) != NULL
+		&& instanceof_function(EG(exception)->ce, zend_ce_cancellation);
+}
+
 ZEND_API bool zend_async_call_main_coroutine_start_handlers(zend_coroutine_t *main_coroutine)
 {
 	zend_coroutine_switch_handlers_vector_t *vector = &ZEND_ASYNC_G(main_coroutine_start_handlers);

@@ -1680,7 +1680,12 @@ ZEND_API zend_result zend_eval_stringl_ex(const char *str, size_t str_len, zval 
 
 	result = zend_eval_stringl(str, str_len, retval_ptr, string_name);
 	if (handle_exceptions && EG(exception)) {
-		result = zend_exception_error(EG(exception), E_ERROR);
+		if (UNEXPECTED(zend_async_is_main_cancelled())) {
+			zend_clear_exception();
+			result = FAILURE;
+		} else {
+			result = zend_exception_error(EG(exception), E_ERROR);
+		}
 	}
 	return result;
 }
