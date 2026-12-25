@@ -1537,6 +1537,12 @@ ZEND_API zend_result zend_update_class_constant(zend_class_constant *c, const ze
 		return FAILURE;
 	}
 
+	if (UNEXPECTED(Z_TYPE(c->value) != IS_CONSTANT_AST)) {
+		/* Another coroutine has evaluated it meanwhile. */
+		zval_ptr_dtor(&tmp);
+		return SUCCESS;
+	}
+
 	zval_ptr_dtor(&c->value);
 	ZVAL_COPY_VALUE(&c->value, &tmp);
 

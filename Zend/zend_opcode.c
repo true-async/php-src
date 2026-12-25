@@ -26,6 +26,7 @@
 #include "zend_API.h"
 #include "zend_sort.h"
 #include "zend_constants.h"
+#include "zend_execute.h"
 #include "zend_observer.h"
 
 #include "zend_vm.h"
@@ -578,6 +579,9 @@ ZEND_API void destroy_op_array(zend_op_array *op_array)
 
 	if (op_array->function_name) {
 		zend_string_release_ex(op_array->function_name, 0);
+	} else if (op_array->prototype) {
+		/* A script has no prototype: this is a file of include_once. */
+		zend_once_file_end(op_array);
 	}
 
 	if (!op_array->refcount || --(*op_array->refcount) > 0) {

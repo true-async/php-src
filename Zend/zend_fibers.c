@@ -33,6 +33,7 @@
 #include "zend_fibers.h"
 
 #include "zend_async_API.h"
+#include "zend_call_marks.h"
 #include "zend_fibers_arginfo.h"
 
 #ifdef HAVE_VALGRIND
@@ -715,7 +716,13 @@ static zend_always_inline zend_fiber_transfer zend_fiber_switch_to(
 		ZVAL_NULL(&transfer.value);
 	}
 
+	/* The marks of this fiber stay on, as those of a call that a nested one interrupts. */
+	zend_call_mark *marks = EG(call_marks);
+	EG(call_marks) = NULL;
+
 	zend_fiber_switch_context(&transfer);
+
+	EG(call_marks) = marks;
 
 	/* Forward bailout into current fiber. */
 	if (UNEXPECTED(transfer.flags & ZEND_FIBER_TRANSFER_FLAG_BAILOUT)) {
@@ -887,6 +894,19 @@ static zend_fiber_event* zend_fiber_event_new(zend_fiber *fiber, const bool is_s
 	return event;
 }
 
+/* Between a Fiber and whoever runs it the marks of both stay on, as without coroutines. */
+static bool zend_fiber_suspend_coroutine(void)
+{
+	zend_call_mark *marks = EG(call_marks);
+	EG(call_marks) = NULL;
+
+	const bool result = ZEND_ASYNC_SUSPEND();
+
+	EG(call_marks) = marks;
+
+	return result;
+}
+
 /**
  * The method suspends the current coroutine until the Fiber returns control.
  *
@@ -952,7 +972,7 @@ static zend_result zend_fiber_await(zend_fiber *fiber, zval *return_value)
 		NULL
 	);
 
-	if (!UNEXPECTED(ZEND_ASYNC_SUSPEND())) {
+	if (!UNEXPECTED(zend_fiber_suspend_coroutine())) {
 		fiber->caller_coroutine = NULL;
 		if (fiber->stack_bottom) {
 			fiber->stack_bottom->prev_execute_data = NULL;
@@ -1044,7 +1064,7 @@ static zend_result zend_fiber_yield(zend_fiber *fiber, zval *value, zval *return
 
 	ZVAL_NULL(return_value);
 
-	if (!UNEXPECTED(ZEND_ASYNC_SUSPEND())) {
+	if (!UNEXPECTED(zend_fiber_suspend_coroutine())) {
 		zend_async_waker_clean(coroutine);
 
 		if (EG(exception) && (zend_is_graceful_exit(EG(exception)) || zend_is_unwind_exit(EG(exception)))) {

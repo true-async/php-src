@@ -689,6 +689,8 @@ struct _zend_ast_ref {
 #define ZEND_GUARD_RECURSION_DEBUG	(1<<5)
 #define ZEND_GUARD_RECURSION_EXPORT	(1<<6)
 #define ZEND_GUARD_RECURSION_JSON	(1<<7)
+/* A coroutine that waits has its mark for the property off: the guard keeps the name. */
+#define ZEND_GUARD_PROPERTY_PARKED	(1<<8)
 
 #define ZEND_GUARD_RECURSION_TYPE(t) ZEND_GUARD_RECURSION_ ## t
 

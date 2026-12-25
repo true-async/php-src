@@ -26,6 +26,7 @@
 #include "zend_compile.h"
 #include "zend_execute.h"
 #include "zend_API.h"
+#include "zend_async_API.h"
 #include "zend_ptr_stack.h"
 #include "zend_constants.h"
 #include "zend_extensions.h"
@@ -5340,6 +5341,68 @@ static zend_never_inline zend_execute_data *zend_init_dynamic_call_array(const z
 
 #define ZEND_FAKE_OP_ARRAY ((zend_op_array*)(intptr_t)-1)
 
+/* A file of include_once or require_once that runs. It is the value of the file in EG(included_files), NULL there
+ * once the file has ended, and hangs on the op_array, whose destruction is the end. */
+typedef struct {
+	zend_async_once_t once;
+	zend_string *path;
+} zend_once_file;
+
+static zend_once_file *zend_once_file_begin(zval *state, zend_string *path)
+{
+	if (zend_async_once_wait_fn == NULL) {
+		return NULL;
+	}
+
+	zend_once_file *file = emalloc(sizeof(zend_once_file));
+	ZEND_ASYNC_ONCE_BEGIN(&file->once);
+	file->path = zend_string_copy(path);
+	ZVAL_PTR(state, file);
+
+	return file;
+}
+
+static void zend_once_file_finish(zend_once_file *file)
+{
+	zval *state = zend_hash_find_known_hash(&EG(included_files), file->path);
+	if (EXPECTED(state)) {
+		ZVAL_NULL(state);
+	}
+	ZEND_ASYNC_ONCE_END(&file->once);
+	zend_string_release(file->path);
+	efree(file);
+}
+
+void zend_once_file_end(zend_op_array *op_array)
+{
+	zend_once_file *file = (zend_once_file *) op_array->prototype;
+	op_array->prototype = NULL;
+	zend_once_file_finish(file);
+}
+
+/* Another coroutine that runs the file may have declared only a part of it yet. */
+static void zend_once_file_wait(const zval *state)
+{
+	if (EXPECTED(Z_TYPE_P(state) != IS_PTR)) {
+		return;
+	}
+
+	zend_once_file *file = Z_PTR_P(state);
+	/* After a bailout the file does not end. Without a coroutine it was the main flow that began the file, before
+	 * there was any other: they all come from the file itself, which may be the whole program. */
+	if (CG(unclean_shutdown) || file->once.coroutine == NULL) {
+		return;
+	}
+
+	/* The same for a coroutine that the file has started. */
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	if (coroutine && coroutine->filename && zend_string_equals(coroutine->filename, file->path)) {
+		return;
+	}
+
+	zend_async_once_wait_fn(&file->once);
+}
+
 static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const zval *inc_filename_zv, int type) /* {{{ */
 {
 	zend_op_array *new_op_array = NULL;
@@ -5357,7 +5420,9 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
 
 				resolved_path = zend_resolve_path(inc_filename);
 				if (EXPECTED(resolved_path)) {
-					if (zend_hash_exists(&EG(included_files), resolved_path)) {
+					zval *state = zend_hash_find(&EG(included_files), resolved_path);
+					if (state) {
+						zend_once_file_wait(state);
 						new_op_array = ZEND_FAKE_OP_ARRAY;
 						zend_string_release_ex(resolved_path, 0);
 						break;
@@ -5381,9 +5446,18 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
 						file_handle.opened_path = zend_string_copy(resolved_path);
 					}
 
-					if (zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path)) {
+					zval *state = zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path);
+					if (state) {
+						zend_once_file *file = zend_once_file_begin(state, file_handle.opened_path);
 						new_op_array = zend_compile_file(&file_handle, (type==ZEND_INCLUDE_ONCE?ZEND_INCLUDE:ZEND_REQUIRE));
+						if (file && new_op_array) {
+							ZEND_ASSERT(!new_op_array->function_name && !new_op_array->prototype);
+							new_op_array->prototype = (zend_function *) file;
+						} else if (file) {
+							zend_once_file_finish(file);
+						}
 					} else {
+						zend_once_file_wait(zend_hash_find(&EG(included_files), file_handle.opened_path));
 						new_op_array = ZEND_FAKE_OP_ARRAY;
 					}
 				} else if (!EG(exception)) {

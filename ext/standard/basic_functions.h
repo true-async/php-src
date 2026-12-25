@@ -105,6 +105,8 @@ typedef struct _php_basic_globals {
 
 	int umask;
 	zend_long unserialize_max_depth;
+	/* Lowercase class name => zend_async_once_t of the running unserialize_callback_func; NULL while none runs */
+	HashTable *unserialize_callbacks;
 } php_basic_globals;
 
 #ifdef ZTS
