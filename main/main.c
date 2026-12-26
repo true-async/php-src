@@ -1517,6 +1517,10 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 
 			if (EXPECTED(!is_local)) {
 				EG(exit_status) = zend_mm_max_allocs_hit() ? ZEND_MM_MAX_ALLOCS_EXIT_STATUS : 255;
+			} else {
+				/* error_get_last() keeps the backtrace until the next fatal error, and with it what the coroutine held. */
+				zval_ptr_dtor(&EG(last_fatal_error_backtrace));
+				ZVAL_UNDEF(&EG(last_fatal_error_backtrace));
 			}
 			if (module_initialized) {
 				if (!PG(display_errors) &&
