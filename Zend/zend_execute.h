@@ -48,7 +48,8 @@ ZEND_API void zend_execute(zend_op_array *op_array, zval *return_value);
 ZEND_API void execute_ex(zend_execute_data *execute_data);
 /* The op_array of a file of include_once is destroyed: other coroutines need not wait for the file any more. */
 void zend_once_file_end(zend_op_array *op_array);
-ZEND_API zend_op_array *zend_compile_once_file(zval *state, zend_file_handle *file_handle, int type);
+#define ZEND_FAKE_OP_ARRAY ((zend_op_array*)(intptr_t)-1)
+ZEND_API zend_op_array *zend_compile_once_file(zend_file_handle *file_handle, int type);
 /* A fatal error has ended the current coroutine: the files that it was in do not end. */
 void zend_once_files_abandon(void);
 ZEND_API void execute_internal(zend_execute_data *execute_data, zval *return_value);

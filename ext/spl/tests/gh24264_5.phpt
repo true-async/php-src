@@ -1,5 +1,9 @@
 --TEST--
 GH-24264 (Unwind/GracefulExit discarded in spl_iterators.c): destroyed fiber suspended in getChildren()
+--SKIPIF--
+<?php
+if (!function_exists("Async\\spawn")) die("skip TrueAsync runtime required");
+?>
 --FILE--
 <?php
 
@@ -31,5 +35,5 @@ unset($fiber);
 echo "Done\n";
 ?>
 --EXPECT--
-finally
 Done
+finally

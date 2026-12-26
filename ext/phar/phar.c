@@ -1653,7 +1653,7 @@ zend_result phar_open_from_filename(
  * that the manifest is proper, then pass it to phar_parse_pharfile().  SUCCESS
  * or FAILURE is returned and pphar is set to a pointer to the phar's manifest
  */
-static zend_result phar_open_from_fp(
+static zend_result phar_parse_from_fp(
 	php_stream* fp,
 	const char *fname,
 	size_t fname_len,
@@ -1835,6 +1835,52 @@ static zend_result phar_open_from_fp(
 	}
 
 	MAPPHAR_ALLOC_FAIL("internal corruption of phar \"%s\" (__HALT_COMPILER(); not found)")
+}
+
+/* Two coroutines that open one archive would both add it. */
+static zend_result phar_open_from_fp(
+	php_stream* fp,
+	const char *fname,
+	size_t fname_len,
+	/* copyable & hash update */ zend_string *alias,
+	uint32_t options,
+	phar_archive_data** pphar,
+	char **error
+) {
+	while (PHAR_G(opening) && zend_async_once_wait_fn(PHAR_G(opening))) {
+		zend_result opened = phar_open_parsed_phar(
+			(char *) fname, fname_len, alias, !strstr(fname, ".phar"), options, pphar, error);
+
+		if (opened == SUCCESS || (error && *error)) {
+			php_stream_close(fp);
+			return opened;
+		}
+	}
+
+	if (PHAR_G(opening) || zend_async_once_wait_fn == NULL) {
+		return phar_parse_from_fp(fp, fname, fname_len, alias, options, pphar, error);
+	}
+
+	zend_result result = FAILURE;
+	bool failed = false;
+	zend_async_once_t once;
+	ZEND_ASYNC_ONCE_BEGIN(&once);
+	PHAR_G(opening) = &once;
+
+	zend_try {
+		result = phar_parse_from_fp(fp, fname, fname_len, alias, options, pphar, error);
+	} zend_catch {
+		failed = true;
+	} zend_end_try();
+
+	PHAR_G(opening) = NULL;
+	ZEND_ASYNC_ONCE_END(&once);
+
+	if (failed) {
+		zend_bailout();
+	}
+
+	return result;
 }
 
 /*
@@ -3258,23 +3304,17 @@ static zend_string *phar_resolve_path(zend_string *filename)
 	return ret;
 }
 
-static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type) /* {{{ */
+static void phar_prepare_file_handle(zend_file_handle *file_handle)
 {
-	zend_op_array *res;
-	zend_string *name = NULL;
-	bool failed;
 	phar_archive_data *phar;
 
-	if (!file_handle || !file_handle->filename) {
-		return phar_orig_compile_file(file_handle, type);
-	}
 	if (phar_has_marker_in_filename(file_handle->filename) && !strstr(ZSTR_VAL(file_handle->filename), "://")) {
 		if (SUCCESS == phar_open_from_filename(ZSTR_VAL(file_handle->filename), ZSTR_LEN(file_handle->filename), NULL, 0, &phar, NULL)) {
 			if (phar->is_zip || phar->is_tar) {
 				zend_file_handle f;
 
 				/* zip or tar-based phar */
-				name = zend_strpprintf(4096, "phar://%pS/%s", file_handle->filename, ".phar/stub.php");
+				zend_string *name = zend_strpprintf(4096, "phar://%pS/%s", file_handle->filename, ".phar/stub.php");
 				zend_stream_init_filename_ex(&f, name);
 				if (SUCCESS == zend_stream_open_function(&f)) {
 					zend_string_release(f.filename);
@@ -3296,6 +3336,7 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 					}
 					*file_handle = f;
 				}
+				zend_string_release(name);
 			} else if (phar->flags & PHAR_FILE_COMPRESSION_MASK) {
 				/* compressed phar */
 				file_handle->type = ZEND_HANDLE_STREAM;
@@ -3311,6 +3352,20 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 			}
 		}
 	}
+}
+
+static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type) /* {{{ */
+{
+	zend_op_array *res;
+	bool failed;
+
+	if (!file_handle || !file_handle->filename) {
+		return phar_orig_compile_file(file_handle, type);
+	}
+	/* Opcache has prepared and read it. */
+	if (!file_handle->buf) {
+		phar_prepare_file_handle(file_handle);
+	}
 
 	zend_try {
 		failed = false;
@@ -3320,10 +3375,6 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 		failed = true;
 		res = NULL;
 	} zend_end_try();
-
-	if (name) {
-		zend_string_release(name);
-	}
 
 	if (failed) {
 		zend_bailout();
@@ -3416,6 +3467,7 @@ PHP_MINIT_FUNCTION(phar) /* {{{ */
 
 	phar_orig_compile_file = zend_compile_file;
 	zend_compile_file = phar_compile_file;
+	zend_prepare_file_handle = phar_prepare_file_handle;
 
 	phar_save_resolve_path = zend_resolve_path;
 	zend_resolve_path = phar_resolve_path;
@@ -3437,6 +3489,7 @@ PHP_MSHUTDOWN_FUNCTION(phar) /* {{{ */
 
 	if (zend_compile_file == phar_compile_file) {
 		zend_compile_file = phar_orig_compile_file;
+		zend_prepare_file_handle = NULL;
 	}
 
 	if (PHAR_G(manifest_cached)) {

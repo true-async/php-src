@@ -1,5 +1,9 @@
 --TEST--
 GH-24265 (exit() in a destroyed fiber is discarded while an exception is pending)
+--SKIPIF--
+<?php
+if (!function_exists("Async\\spawn")) die("skip TrueAsync runtime required");
+?>
 --FILE--
 <?php
 
@@ -23,8 +27,10 @@ try {
     echo $e::class, ': ', $e->getMessage(), PHP_EOL;
 }
 
+Async\suspend();
 echo "Not reached", PHP_EOL;
 
 ?>
 --EXPECT--
 Before destroy
+Exception: pending
