@@ -5392,6 +5392,22 @@ void zend_once_file_end(zend_op_array *op_array)
 		&& (ZEND_HAS_OOM() || instanceof_function(EG(exception)->ce, zend_ce_compile_error)));
 }
 
+/* `state` is the value that EG(included_files) has just got for the file. */
+ZEND_API zend_op_array *zend_compile_once_file(zval *state, zend_file_handle *file_handle, int type)
+{
+	zend_once_file *file = zend_once_file_begin(state, file_handle->opened_path);
+	zend_op_array *op_array = zend_compile_file(file_handle, type);
+
+	if (file && op_array) {
+		ZEND_ASSERT(!op_array->function_name && !op_array->prototype);
+		op_array->prototype = (zend_function *) file;
+	} else if (file) {
+		zend_once_file_finish(file, EG(exception) != NULL);
+	}
+
+	return op_array;
+}
+
 void zend_once_files_abandon(void)
 {
 	zval *state;
@@ -5477,14 +5493,7 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
 					zval *state = zend_once_file_wait(file_handle.opened_path)
 						? NULL : zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path);
 					if (state) {
-						zend_once_file *file = zend_once_file_begin(state, file_handle.opened_path);
-						new_op_array = zend_compile_file(&file_handle, (type==ZEND_INCLUDE_ONCE?ZEND_INCLUDE:ZEND_REQUIRE));
-						if (file && new_op_array) {
-							ZEND_ASSERT(!new_op_array->function_name && !new_op_array->prototype);
-							new_op_array->prototype = (zend_function *) file;
-						} else if (file) {
-							zend_once_file_finish(file, EG(exception) != NULL);
-						}
+						new_op_array = zend_compile_once_file(state, &file_handle, (type==ZEND_INCLUDE_ONCE?ZEND_INCLUDE:ZEND_REQUIRE));
 					} else {
 						new_op_array = ZEND_FAKE_OP_ARRAY;
 					}

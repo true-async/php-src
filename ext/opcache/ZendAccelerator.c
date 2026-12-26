@@ -1976,6 +1976,24 @@ static zend_persistent_script *opcache_compile_file(zend_file_handle *file_handl
 		}
 	}
 
+	/* Read the file before anything is recorded: another coroutine may run while this one waits for it, and what that one
+	 * reports and declares is not of this file. Of an archive phar_compile_file() reads another file, or in another way. */
+	char *buf;
+	size_t size;
+	if (!is_phar_file(file_handle->filename) && zend_stream_fixup(file_handle, &buf, &size) == FAILURE) {
+		*op_array_p = NULL;
+		if (!EG(exception)) {
+			if (type == ZEND_REQUIRE) {
+				zend_message_dispatcher(ZMSG_FAILED_REQUIRE_FOPEN, ZSTR_VAL(file_handle->filename));
+			} else {
+				zend_message_dispatcher(ZMSG_FAILED_INCLUDE_FOPEN, ZSTR_VAL(file_handle->filename));
+			}
+		}
+		return NULL;
+	}
+
+	zend_begin_record_errors();
+
 	/* Save the original values for the op_array, function table and class table */
 	orig_active_op_array = CG(active_op_array);
 	orig_functions_count = EG(function_table)->nNumUsed;
@@ -2118,8 +2136,6 @@ static zend_op_array *file_cache_compile_file(zend_file_handle *file_handle, int
 
 		return zend_accel_load_script(persistent_script, 1);
 	}
-
-	zend_begin_record_errors();
 
 	persistent_script = opcache_compile_file(file_handle, type, &op_array);
 
@@ -2486,6 +2502,11 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 				return NULL;
 		    }
 
+			/* The buffer of the key may be that of another coroutine by now, if this one had to wait. */
+			if (key) {
+				key = accel_make_persistent_key(file_handle->filename);
+			}
+
 			if (file_handle->opened_path) {
 				bucket = zend_accel_hash_find_entry(&ZCSG(hash), file_handle->opened_path);
 
@@ -2577,7 +2598,10 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 			return accelerator_orig_compile_file(file_handle, type);
 		}
 
-		zend_begin_record_errors();
+		/* Another coroutine may make its key in the same buffer while the file is read. */
+		if (key) {
+			key = zend_string_dup(key, 0);
+		}
 
 		SHM_PROTECT();
 		HANDLE_UNBLOCK_INTERRUPTIONS();
@@ -2599,6 +2623,9 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 			bool orig_gc_state = gc_enable(false);
 			persistent_script = cache_script_in_shared_memory(persistent_script, key, &from_shared_memory);
 			gc_enable(orig_gc_state);
+		}
+		if (key) {
+			zend_string_release_ex(key, 0);
 		}
 
 		/* Caching is disabled, returning op_array;
