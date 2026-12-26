@@ -1523,6 +1523,17 @@ static void zend_exception_handler_call_event(zend_call_mark *mark, zend_call_ma
 	}
 }
 
+ZEND_API bool zend_is_in_user_exception_handler(void)
+{
+	for (const zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL && mark->handler == zend_exception_handler_call_event) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 ZEND_API ZEND_COLD void zend_error_zstr_at(
 		int orig_type, zend_string *error_filename, uint32_t error_lineno, zend_string *message)
 {
