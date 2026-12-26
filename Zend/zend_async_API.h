@@ -2289,6 +2289,11 @@ typedef struct {
 
 	/* How many of active_event_count are background events */
 	unsigned int background_event_count;
+
+	/* Whose time limit runs: the scope of the request that has set it, or NULL for a limit of the script. */
+	zend_async_scope_t *time_limit_scope;
+	/* It has passed while another coroutine ran. */
+	bool is_time_limit_passed;
 } zend_async_globals_t;
 
 BEGIN_EXTERN_C()
@@ -2842,6 +2847,17 @@ ZEND_API bool zend_async_is_main_cancelled(void);
  * scheduler or the event loop, which run on the stack of any coroutine, nor one of a coroutine that the end of the
  * script unwinds. */
 ZEND_API bool zend_async_is_fatal_local(void);
+
+/* The time limit is one timer of the thread. In a coroutine that fails alone it is set for the request alone, and ends
+ * with the scope of that request. */
+ZEND_API void zend_async_time_limit_set(void);
+/* The timer has fired. False if the limit is that of a request which does not run now: a coroutine of it gets the
+ * error when it goes on, see zend_async_time_limit_resume(). */
+ZEND_API bool zend_async_time_limit_is_mine(void);
+/* The current coroutine goes on, and is_time_limit_passed is set. */
+ZEND_API void zend_async_time_limit_resume(void);
+/* The scope is over. */
+ZEND_API void zend_async_time_limit_forget(const zend_async_scope_t *scope);
 
 /* Future API Functions */
 #define ZEND_ASYNC_NEW_FUTURE(thread_safe) zend_async_new_future_fn(thread_safe, 0)

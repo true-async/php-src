@@ -331,6 +331,8 @@ static void internal_globals_ctor(zend_async_globals_t *globals)
 	globals->active_coroutine_count = 0;
 	globals->active_event_count = 0;
 	globals->background_event_count = 0;
+	globals->time_limit_scope = NULL;
+	globals->is_time_limit_passed = false;
 	globals->coroutine = NULL;
 	globals->main_scope = NULL;
 	globals->scheduler = NULL;
@@ -2137,6 +2139,62 @@ ZEND_API bool zend_async_is_fatal_local(void)
 
 	return coroutine != NULL && ZEND_COROUTINE_FAILS_ALONE(coroutine) && !ZEND_COROUTINE_IS_BAILOUT(coroutine)
 		&& !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
+}
+
+static bool time_limit_is_of_current_scope(void)
+{
+	const zend_async_scope_t *const owner = ZEND_ASYNC_G(time_limit_scope);
+
+	for (const zend_async_scope_t *scope = ZEND_ASYNC_CURRENT_SCOPE; scope != NULL; scope = scope->parent_scope) {
+		if (scope == owner) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+ZEND_API void zend_async_time_limit_set(void)
+{
+	zend_async_scope_t *scope = ZEND_ASYNC_CURRENT_SCOPE;
+
+	if (scope != NULL && !ZEND_ASYNC_SCOPE_FAILS_ALONE(scope)) {
+		scope = NULL;
+	} else if (scope != NULL && scope->request_scope != NULL) {
+		scope = scope->request_scope;
+	}
+
+	ZEND_ASYNC_G(time_limit_scope) = scope;
+	ZEND_ASYNC_G(is_time_limit_passed) = false;
+}
+
+ZEND_API bool zend_async_time_limit_is_mine(void)
+{
+	if (ZEND_ASYNC_G(time_limit_scope) == NULL || time_limit_is_of_current_scope()) {
+		return true;
+	}
+
+	ZEND_ASYNC_G(is_time_limit_passed) = true;
+
+	return false;
+}
+
+ZEND_API void zend_async_time_limit_resume(void)
+{
+	if (time_limit_is_of_current_scope()) {
+		ZEND_ASYNC_G(is_time_limit_passed) = false;
+		zend_atomic_bool_store_ex(&EG(timed_out), true);
+		zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
+	}
+}
+
+ZEND_API void zend_async_time_limit_forget(const zend_async_scope_t *scope)
+{
+	if (UNEXPECTED(ZEND_ASYNC_G(time_limit_scope) == scope)) {
+		ZEND_ASYNC_G(time_limit_scope) = NULL;
+		ZEND_ASYNC_G(is_time_limit_passed) = false;
+		zend_unset_timeout();
+	}
 }
 
 ZEND_API bool zend_async_call_main_coroutine_start_handlers(zend_coroutine_t *main_coroutine)

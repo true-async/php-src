@@ -510,6 +510,7 @@ static PHP_INI_MH(OnUpdateTimeout)
 		 * the timeout, so it's not needed to do so at script end.
 		 */
 		zend_set_timeout(EG(timeout_seconds), 0);
+		zend_async_time_limit_set();
 	}
 	return SUCCESS;
 }

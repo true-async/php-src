@@ -1721,6 +1721,10 @@ ZEND_API void ZEND_FASTCALL zend_timeout(void) /* {{{ */
 	zend_set_timeout_ex(0, true);
 #endif
 
+	if (!zend_async_time_limit_is_mine()) {
+		return;
+	}
+
 	/* It unwinds a coroutine that fails alone, as a memory-limit error does: what the coroutine holds is released. */
 	if (zend_async_is_fatal_local()) {
 		zend_mm_delayed_error_or_panic(true, "Maximum execution time of " ZEND_LONG_FMT " second%s exceeded", EG(timeout_seconds), EG(timeout_seconds) == 1 ? "" : "s");
