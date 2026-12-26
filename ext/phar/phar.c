@@ -1653,7 +1653,7 @@ zend_result phar_open_from_filename(
  * that the manifest is proper, then pass it to phar_parse_pharfile().  SUCCESS
  * or FAILURE is returned and pphar is set to a pointer to the phar's manifest
  */
-static zend_result phar_open_from_fp(
+static zend_result phar_parse_from_fp(
 	php_stream* fp,
 	const char *fname,
 	size_t fname_len,
@@ -1835,6 +1835,52 @@ static zend_result phar_open_from_fp(
 	}
 
 	MAPPHAR_ALLOC_FAIL("internal corruption of phar \"%s\" (__HALT_COMPILER(); not found)")
+}
+
+/* Two coroutines that open one archive would both add it. */
+static zend_result phar_open_from_fp(
+	php_stream* fp,
+	const char *fname,
+	size_t fname_len,
+	/* copyable & hash update */ zend_string *alias,
+	uint32_t options,
+	phar_archive_data** pphar,
+	char **error
+) {
+	while (PHAR_G(opening) && zend_async_once_wait_fn(PHAR_G(opening))) {
+		zend_result opened = phar_open_parsed_phar(
+			(char *) fname, fname_len, alias, !strstr(fname, ".phar"), options, pphar, error);
+
+		if (opened == SUCCESS || (error && *error)) {
+			php_stream_close(fp);
+			return opened;
+		}
+	}
+
+	if (PHAR_G(opening) || zend_async_once_wait_fn == NULL) {
+		return phar_parse_from_fp(fp, fname, fname_len, alias, options, pphar, error);
+	}
+
+	zend_result result = FAILURE;
+	bool failed = false;
+	zend_async_once_t once;
+	ZEND_ASYNC_ONCE_BEGIN(&once);
+	PHAR_G(opening) = &once;
+
+	zend_try {
+		result = phar_parse_from_fp(fp, fname, fname_len, alias, options, pphar, error);
+	} zend_catch {
+		failed = true;
+	} zend_end_try();
+
+	PHAR_G(opening) = NULL;
+	ZEND_ASYNC_ONCE_END(&once);
+
+	if (failed) {
+		zend_bailout();
+	}
+
+	return result;
 }
 
 /*
