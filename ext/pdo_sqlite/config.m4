@@ -29,7 +29,8 @@ if test "$PHP_PDO_SQLITE" != "no"; then
   PHP_SUBST([PDO_SQLITE_SHARED_LIBADD])
   PHP_NEW_EXTENSION([pdo_sqlite],
     [pdo_sqlite.c sqlite_driver.c sqlite_statement.c sqlite_sql_parser.c],
-    [$ext_shared])
+    [$ext_shared],,
+    [-DZEND_ENABLE_STATIC_TSRMLS_CACHE=1])
 
   PHP_ADD_EXTENSION_DEP(pdo_sqlite, pdo)
   PHP_ADD_MAKEFILE_FRAGMENT
