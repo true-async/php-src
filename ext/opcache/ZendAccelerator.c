@@ -2462,7 +2462,9 @@ zend_op_array *persistent_compile_file(zend_file_handle *file_handle, int type)
 	     (EG(current_execute_data) &&
 	      EG(current_execute_data)->func &&
 	      ZEND_USER_CODE(EG(current_execute_data)->func->common.type) &&
-	      ZCG(cache_opline) == EG(current_execute_data)->opline))) {
+	      ZCG(cache_opline) == EG(current_execute_data)->opline &&
+	      file_handle->opened_path &&
+	      zend_string_equals(file_handle->opened_path, ZCG(cache_persistent_script)->script.filename)))) {
 
 		persistent_script = ZCG(cache_persistent_script);
 		if (ZSTR_LEN(ZCG(key))) {
@@ -2989,7 +2991,9 @@ static zend_result persistent_stream_open_function(zend_file_handle *handle)
 		    (EG(current_execute_data) &&
 		     EG(current_execute_data)->func &&
 		     ZEND_USER_CODE(EG(current_execute_data)->func->common.type) &&
-		     ZCG(cache_opline) == EG(current_execute_data)->opline)) {
+		     ZCG(cache_opline) == EG(current_execute_data)->opline &&
+		     /* Another coroutine may have resolved its own file at this opline meanwhile. */
+		     zend_string_equals(handle->filename, ZCG(cache_persistent_script)->script.filename))) {
 
 			/* we are in include_once or FastCGI request */
 			handle->opened_path = zend_string_copy(ZCG(cache_persistent_script)->script.filename);
