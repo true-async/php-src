@@ -333,6 +333,8 @@ static void internal_globals_ctor(zend_async_globals_t *globals)
 	globals->background_event_count = 0;
 	globals->time_limit_scope = NULL;
 	globals->is_time_limit_passed = false;
+	globals->unwinding_frame = NULL;
+	globals->is_unwinding = false;
 	globals->coroutine = NULL;
 	globals->main_scope = NULL;
 	globals->scheduler = NULL;
@@ -2139,6 +2141,61 @@ ZEND_API bool zend_async_is_fatal_local(void)
 
 	return coroutine != NULL && ZEND_COROUTINE_FAILS_ALONE(coroutine) && !ZEND_COROUTINE_IS_BAILOUT(coroutine)
 		&& !ZEND_ASYNC_IS_SCHEDULER_CONTEXT;
+}
+
+ZEND_API void zend_unwinding_begin(zend_unwinding *unwinding)
+{
+	unwinding->outer_frame = ZEND_ASYNC_G(unwinding_frame);
+	unwinding->call_marks = EG(call_marks);
+	unwinding->linking_class = CG(current_linking_class);
+
+	if (UNEXPECTED(zend_async_is_fatal_local())) {
+		ZEND_ASYNC_G(unwinding_frame) = EG(current_execute_data);
+	}
+}
+
+ZEND_API bool zend_unwinding_starts(void)
+{
+	const zend_execute_data *const frame = ZEND_ASYNC_G(unwinding_frame);
+
+	/* An exit that is on its way leaves no room for another one. */
+	if (frame == NULL || frame != EG(current_execute_data) || EG(exception) != NULL || ZEND_HAS_OOM()) {
+		return false;
+	}
+
+	ZEND_ASYNC_G(is_unwinding) = true;
+
+	return true;
+}
+
+ZEND_API void zend_unwinding_caught(const zend_unwinding *unwinding)
+{
+	const zend_execute_data *const frame = ZEND_ASYNC_G(unwinding_frame);
+	ZEND_ASYNC_G(unwinding_frame) = unwinding->outer_frame;
+
+	/* Of two around the same call the outer one goes on. */
+	if (!ZEND_ASYNC_G(is_unwinding) || frame == unwinding->outer_frame) {
+		zend_bailout();
+	}
+
+	ZEND_ASYNC_G(is_unwinding) = false;
+	EG(call_marks) = unwinding->call_marks;
+	CG(current_linking_class) = unwinding->linking_class;
+
+	/* What the class that is being linked still needs: the next one that is linked would load that. */
+	if (CG(delayed_autoloads) != NULL) {
+		zend_hash_clean(CG(delayed_autoloads));
+	}
+
+	/* What the code has left behind is no leak, and what it has recorded has been reported with the error. */
+	EG(flags) |= EG_FLAGS_BAILOUT_SURVIVED;
+
+	if (EG(errors).size > 0) {
+		zend_free_recorded_errors();
+	}
+
+	EG(delayed_oom).state = ZEND_OOM_STATE_HANDLED;
+	zend_throw_unwind_exit();
 }
 
 static bool time_limit_is_of_current_scope(void)

@@ -1296,6 +1296,10 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 		zend_output_debug_string(1, "%s(%d) : Bailed out without a bailout address!", filename, lineno);
 		exit(-1);
 	}
+	/* The coroutine goes on, see zend_try_unwinding. */
+	if (UNEXPECTED(ZEND_ASYNC_G(is_unwinding))) {
+		LONGJMP(*EG(bailout), FAILURE);
+	}
 	gc_protect(1);
 	CG(unclean_shutdown) = 1;
 	CG(active_class_entry) = NULL;
@@ -1335,6 +1339,9 @@ ZEND_API void zend_bailout_survived(zend_execute_data *frame)
 	EG(exception_class) = NULL;
 	EG(fake_scope) = NULL;
 	CG(current_linking_class) = NULL;
+	if (CG(delayed_autoloads) != NULL) {
+		zend_hash_clean(CG(delayed_autoloads));
+	}
 	php_basic_abandon_calls();
 
 	/* What other coroutines may wait for */

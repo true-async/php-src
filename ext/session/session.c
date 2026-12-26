@@ -213,7 +213,7 @@ PHPAPI zend_result php_session_destroy(void)
 
 	php_rshutdown_session_globals();
 
-	/* A fatal error in close() of a user handler: the script goes on after it. */
+	/* A fatal error in close() of a user handler that has bailed out: the script goes on after it. */
 	if (UNEXPECTED(is_shutdown_clean && CG(unclean_shutdown))) {
 		zend_bailout_take_back(execute_data);
 	}

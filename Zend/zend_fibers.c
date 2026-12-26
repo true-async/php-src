@@ -120,6 +120,7 @@ typedef struct _zend_fiber_vm_state {
 	zend_class_entry *exception_class;
 	uint32_t jit_trace_num;
 	JMP_BUF *bailout;
+	zend_execute_data *unwinding_frame;
 	zend_fiber *active_fiber;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	void *stack_base;
@@ -139,6 +140,7 @@ static zend_always_inline void zend_fiber_capture_vm_state(zend_fiber_vm_state *
 	state->exception_class = EG(exception_class);
 	state->jit_trace_num = EG(jit_trace_num);
 	state->bailout = EG(bailout);
+	state->unwinding_frame = ZEND_ASYNC_G(unwinding_frame);
 	state->active_fiber = EG(active_fiber);
 #ifdef ZEND_CHECK_STACK_LIMIT
 	state->stack_base = EG(stack_base);
@@ -158,6 +160,7 @@ static zend_always_inline void zend_fiber_restore_vm_state(zend_fiber_vm_state *
 	EG(exception_class) = state->exception_class;
 	EG(jit_trace_num) = state->jit_trace_num;
 	EG(bailout) = state->bailout;
+	ZEND_ASYNC_G(unwinding_frame) = state->unwinding_frame;
 	EG(active_fiber) = state->active_fiber;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	EG(stack_base) = state->stack_base;
@@ -519,6 +522,7 @@ ZEND_API void zend_fiber_switch_context(zend_fiber_transfer *transfer)
 	 * and without this would run inside a window it never opened. */
 	EG(error_handling) = EH_NORMAL;
 	EG(exception_class) = NULL;
+	ZEND_ASYNC_G(unwinding_frame) = NULL;
 
 	to->status = ZEND_FIBER_STATUS_RUNNING;
 
