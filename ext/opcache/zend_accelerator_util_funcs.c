@@ -343,6 +343,10 @@ static void zend_accel_do_delayed_early_binding(
 				zend_class_entry *parent_ce = !(orig_ce->ce_flags & ZEND_ACC_LINKED)
 					? zend_hash_find_ex_ptr(EG(class_table), early_binding->lc_parent_name, 1)
 					: NULL;
+				/* A parent that another coroutine is linking lacks what it inherits. The opcode waits for it. */
+				if (parent_ce && !(parent_ce->ce_flags & ZEND_ACC_LINKED)) {
+					continue;
+				}
 				if (parent_ce || (orig_ce->ce_flags & ZEND_ACC_LINKED)) {
 					ce = zend_try_early_bind(orig_ce, parent_ce, early_binding->lcname, zv);
 				} else if (ZSTR_LEN(early_binding->lc_parent_name) == 0) {
