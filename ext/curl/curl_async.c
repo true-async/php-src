@@ -1233,8 +1233,8 @@ CURLMcode curl_async_select(php_curlm * curl_m, int timeout_ms, int* numfds)
 	curl_multi_socket_action(multi_handle, CURL_SOCKET_TIMEOUT, 0, &running_handles);
 	curl_async_multi_update_running(async_event, running_handles);
 
-	/* Nothing would wake the coroutine for a transfer that has already ended. */
-	if (running_handles == 0 || async_event->transfers_done) {
+	/* Nothing would wake the coroutine for a transfer that has already ended, and without a timeout it only asks. */
+	if (running_handles == 0 || async_event->transfers_done || timeout_ms == 0) {
 		*numfds = async_event->poll_list.nNumUsed;
 		return CURLM_OK;
 	}
