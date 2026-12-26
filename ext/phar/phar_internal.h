@@ -24,6 +24,7 @@
 #include "tar.h"
 #include "pharzip.h"
 #include "zend_hash.h"
+#include "zend_async_API.h"
 #include "ext/spl/spl_directory.h"
 
 /* PHP_ because this is public information via MINFO */
@@ -151,6 +152,8 @@ ZEND_BEGIN_MODULE_GLOBALS(phar)
 	const char* last_alias;
 	phar_archive_data* last_phar;
 	HashTable mime_types;
+	/* set while a coroutine reads an archive that is not in phar_fname_map yet */
+	zend_async_once_t *opening;
 ZEND_END_MODULE_GLOBALS(phar)
 
 ZEND_EXTERN_MODULE_GLOBALS(phar)

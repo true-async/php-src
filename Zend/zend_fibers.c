@@ -1449,6 +1449,8 @@ static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 	return &fiber->std;
 }
 
+/* Dropping a suspended Fiber does not wait for it: its finally blocks run in its own coroutine, when the current one
+ * next waits or ends. An exit() there ends the script from that moment. */
 static void zend_fiber_release_coroutine(zend_fiber *fiber)
 {
 	if (fiber->coroutine == NULL) {

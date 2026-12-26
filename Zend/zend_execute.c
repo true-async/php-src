@@ -5341,8 +5341,6 @@ static zend_never_inline zend_execute_data *zend_init_dynamic_call_array(const z
 }
 /* }}} */
 
-#define ZEND_FAKE_OP_ARRAY ((zend_op_array*)(intptr_t)-1)
-
 /* A file of include_once or require_once that runs. It is the value of the file in EG(included_files), NULL there
  * once the file has ended, and hangs on the op_array, whose destruction is the end. */
 typedef struct {
@@ -5392,22 +5390,6 @@ void zend_once_file_end(zend_op_array *op_array)
 		&& (ZEND_HAS_OOM() || instanceof_function(EG(exception)->ce, zend_ce_compile_error)));
 }
 
-/* `state` is the value that EG(included_files) has just got for the file. */
-ZEND_API zend_op_array *zend_compile_once_file(zval *state, zend_file_handle *file_handle, int type)
-{
-	zend_once_file *file = zend_once_file_begin(state, file_handle->opened_path);
-	zend_op_array *op_array = zend_compile_file(file_handle, type);
-
-	if (file && op_array) {
-		ZEND_ASSERT(!op_array->function_name && !op_array->prototype);
-		op_array->prototype = (zend_function *) file;
-	} else if (file) {
-		zend_once_file_finish(file, EG(exception) != NULL);
-	}
-
-	return op_array;
-}
-
 void zend_once_files_abandon(void)
 {
 	zval *state;
@@ -5447,6 +5429,29 @@ static bool zend_once_file_wait(zend_string *path)
 	}
 
 	return !zend_async_once_wait_fn(&file->once) || zend_once_file_wait(path);
+}
+
+/* Returns ZEND_FAKE_OP_ARRAY for a file that is included already. The opened path of the handle is set. */
+ZEND_API zend_op_array *zend_compile_once_file(zend_file_handle *file_handle, int type)
+{
+	zval *state = zend_once_file_wait(file_handle->opened_path)
+		? NULL : zend_hash_add_empty_element(&EG(included_files), file_handle->opened_path);
+
+	if (!state) {
+		return ZEND_FAKE_OP_ARRAY;
+	}
+
+	zend_once_file *file = zend_once_file_begin(state, file_handle->opened_path);
+	zend_op_array *op_array = zend_compile_file(file_handle, type);
+
+	if (file && op_array) {
+		ZEND_ASSERT(!op_array->function_name && !op_array->prototype);
+		op_array->prototype = (zend_function *) file;
+	} else if (file) {
+		zend_once_file_finish(file, EG(exception) != NULL);
+	}
+
+	return op_array;
 }
 
 static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const zval *inc_filename_zv, int type) /* {{{ */
@@ -5490,13 +5495,7 @@ static zend_never_inline zend_op_array* ZEND_FASTCALL zend_include_or_eval(const
 						file_handle.opened_path = zend_string_copy(resolved_path);
 					}
 
-					zval *state = zend_once_file_wait(file_handle.opened_path)
-						? NULL : zend_hash_add_empty_element(&EG(included_files), file_handle.opened_path);
-					if (state) {
-						new_op_array = zend_compile_once_file(state, &file_handle, (type==ZEND_INCLUDE_ONCE?ZEND_INCLUDE:ZEND_REQUIRE));
-					} else {
-						new_op_array = ZEND_FAKE_OP_ARRAY;
-					}
+					new_op_array = zend_compile_once_file(&file_handle, (type==ZEND_INCLUDE_ONCE?ZEND_INCLUDE:ZEND_REQUIRE));
 				} else if (!EG(exception)) {
 					zend_message_dispatcher(
 						(type == ZEND_INCLUDE_ONCE) ?
