@@ -1409,10 +1409,24 @@ ZEND_API void zend_fiber_suspend(zend_fiber *fiber, zval *value, zval *return_va
 	zend_fiber_delegate_transfer_result(&transfer, EG(current_execute_data), return_value);
 }
 
+/* Whether another extension has made the running fiber: it switches fibers without the scheduler, and a Fiber made in it
+ * is no coroutine but switches the same way. So does one made in such a Fiber. */
+static bool zend_fiber_is_in_foreign_context(void)
+{
+	const zend_fiber_context *context = EG(current_fiber_context);
+
+	return context != EG(main_fiber_context) && context->kind != ZEND_ASYNC_GET_CE(ZEND_ASYNC_CLASS_COROUTINE);
+}
+
 static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 {
 	zend_fiber *fiber = emalloc(sizeof(zend_fiber));
 	memset(fiber, 0, sizeof(zend_fiber));
+
+	if ((ZEND_ASYNC_IS_READY || ZEND_ASYNC_IS_ACTIVE) && UNEXPECTED(zend_fiber_is_in_foreign_context())) {
+		zend_object_std_init(&fiber->std, ce);
+		return &fiber->std;
+	}
 
 	if (UNEXPECTED(ZEND_ASYNC_IS_READY)) {
 		ZEND_ASYNC_SCHEDULER_LAUNCH();
@@ -1887,7 +1901,7 @@ ZEND_METHOD(Fiber, suspend)
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
-	if (EXPECTED(coroutine)) {
+	if (EXPECTED(coroutine && !EG(active_fiber))) {
 		if (UNEXPECTED(!ZEND_COROUTINE_IS_FIBER(coroutine))) {
 			zend_throw_error(zend_ce_fiber_error, "Cannot suspend outside of a fiber");
 			RETURN_THROWS();
@@ -2126,15 +2140,11 @@ ZEND_METHOD(Fiber, getCurrent)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (EXPECTED(coroutine) && ZEND_COROUTINE_IS_FIBER(coroutine)) {
-		zend_fiber *fiber = coroutine->extended_data;
-		RETURN_OBJ_COPY(&fiber->std);
-	} else if (EXPECTED(coroutine)) {
-		RETURN_NULL();
-	}
-
 	zend_fiber *fiber = EG(active_fiber);
+
+	if (EXPECTED(!fiber && coroutine && ZEND_COROUTINE_IS_FIBER(coroutine))) {
+		fiber = coroutine->extended_data;
+	}
 
 	if (!fiber) {
 		RETURN_NULL();
