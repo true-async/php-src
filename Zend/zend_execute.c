@@ -5380,6 +5380,22 @@ void zend_once_file_end(zend_op_array *op_array)
 	zend_once_file_finish(file);
 }
 
+void zend_once_files_abandon(void)
+{
+	zval *state;
+
+	ZEND_HASH_MAP_FOREACH_VAL(&EG(included_files), state) {
+		if (UNEXPECTED(Z_TYPE_P(state) == IS_PTR)) {
+			zend_once_file *file = Z_PTR_P(state);
+
+			if (file->once.coroutine == ZEND_ASYNC_CURRENT_COROUTINE) {
+				ZVAL_NULL(state);
+				ZEND_ASYNC_ONCE_END(&file->once);
+			}
+		}
+	} ZEND_HASH_FOREACH_END();
+}
+
 /* Another coroutine that runs the file may have declared only a part of it yet. */
 static void zend_once_file_wait(const zval *state)
 {

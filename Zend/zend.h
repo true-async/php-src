@@ -299,6 +299,14 @@ void zend_set_utility_values(zend_utility_values *utility_values);
 void zend_unload_modules(void);
 
 ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32_t lineno);
+/* For code that has caught the bailout of a fatal error and lets the script go on. A bailout prepares the engine for the
+ * end of the request: generators no longer run their finally blocks, user filters fail, the cycle collector stops. This
+ * takes that back. The memory of the calls that did not return stays taken until the end of the request.
+ * `frame` is EG(current_execute_data) of the code that goes on. */
+ZEND_API void zend_bailout_take_back(zend_execute_data *frame);
+/* The same for a fatal error that ends only the current coroutine, see zend_async_is_fatal_local(): it lets go of what the
+ * coroutine held and others wait for as well. */
+ZEND_API void zend_bailout_survived(zend_execute_data *frame);
 ZEND_API size_t zend_get_page_size(void);
 
 ZEND_API size_t zend_vspprintf(char **pbuf, size_t max_len, const char *format, va_list ap);

@@ -380,6 +380,8 @@ struct _zend_executor_globals {
 #define EG_FLAGS_IN_RESOURCE_SHUTDOWN	(1<<2)
 /* The coroutines of the shutdown functions run; the destructors come after them. */
 #define EG_FLAGS_BEFORE_DESTRUCTORS		(1<<3)
+/* The script went on after a bailout, see zend_bailout_survived(). */
+#define EG_FLAGS_BAILOUT_SURVIVED		(1<<4)
 
 struct _zend_ini_scanner_globals {
 	zend_file_handle *yy_in;

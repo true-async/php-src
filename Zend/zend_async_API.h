@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.31.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.32.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 31
+#define ZEND_ASYNC_API_VERSION_MINOR 32
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -1575,6 +1575,10 @@ struct _zend_async_scope_s {
  * Such a scope must not be disposed by parent-cascade or automatic flow; the owner is responsible for
  * clearing this flag and calling ZEND_ASYNC_SCOPE_RELEASE when its work is done. */
 #define ZEND_ASYNC_SCOPE_F_OWNER_PINNED (1u << 17)
+/* A fatal error of a coroutine in the scope ends that coroutine alone, with an exception, and the script goes on: a
+ * server outlives the errors of its requests. Set by the owner before anything runs in the scope; the scopes made
+ * under it and the coroutines take it over. */
+#define ZEND_ASYNC_SCOPE_F_FAILS_ALONE (1u << 18)
 
 #define ZEND_ASYNC_SCOPE_IS_CLOSED(scope) (((scope)->event.flags & ZEND_ASYNC_SCOPE_F_CLOSED) != 0)
 #define ZEND_ASYNC_SCOPE_IS_NO_FREE_MEMORY(scope) \
@@ -1591,6 +1595,10 @@ struct _zend_async_scope_s {
 	((scope)->event.flags |= ZEND_ASYNC_SCOPE_F_OWNER_PINNED)
 #define ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(scope) \
 	((scope)->event.flags &= ~ZEND_ASYNC_SCOPE_F_OWNER_PINNED)
+#define ZEND_ASYNC_SCOPE_FAILS_ALONE(scope) \
+	(((scope)->event.flags & ZEND_ASYNC_SCOPE_F_FAILS_ALONE) != 0)
+#define ZEND_ASYNC_SCOPE_SET_FAILS_ALONE(scope) \
+	((scope)->event.flags |= ZEND_ASYNC_SCOPE_F_FAILS_ALONE)
 #define ZEND_ASYNC_SCOPE_IS_BAILOUT(scope) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(scope)->event)
 #define ZEND_ASYNC_SCOPE_SET_BAILOUT(scope) \
@@ -1804,7 +1812,7 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_SUSPENDED(coroutine) \
 	((coroutine)->waker != NULL && ZEND_ASYNC_WAKER_WAITING((coroutine)->waker))
 
-/* Coroutine flags (bits 13-20, bits 0-12 reserved for event flags) */
+/* Coroutine flags (bits 13-21, bits 0-12 reserved for event flags) */
 #define ZEND_COROUTINE_F_STARTED (1u << 13) /* coroutine is started */
 #define ZEND_COROUTINE_F_CANCELLED (1u << 14) /* coroutine is cancelled */
 #define ZEND_COROUTINE_F_ZOMBIE (1u << 15) /* coroutine is a zombie */
@@ -1814,6 +1822,7 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_F_YIELD (1u << 19) /* coroutine is YIELD */
 #define ZEND_COROUTINE_F_IN_HANDLER \
 	(1u << 20) /* coroutine is finished, and an exception handler of its scope runs in it */
+#define ZEND_COROUTINE_F_FAILS_ALONE (1u << 21) /* see ZEND_ASYNC_SCOPE_F_FAILS_ALONE */
 
 #define ZEND_COROUTINE_IS_ZOMBIE(coroutine) \
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_ZOMBIE) != 0)
@@ -1859,6 +1868,10 @@ struct _zend_coroutine_s {
 	((coroutine)->event.flags |= ZEND_COROUTINE_F_IN_HANDLER)
 #define ZEND_COROUTINE_CLR_IN_HANDLER(coroutine) \
 	((coroutine)->event.flags &= ~ZEND_COROUTINE_F_IN_HANDLER)
+#define ZEND_COROUTINE_FAILS_ALONE(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_FAILS_ALONE) != 0)
+#define ZEND_COROUTINE_SET_FAILS_ALONE(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_FAILS_ALONE)
 #define ZEND_COROUTINE_IS_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(coroutine)->event)
 #define ZEND_COROUTINE_SET_BAILOUT(coroutine) \
@@ -2797,6 +2810,11 @@ ZEND_API bool zend_async_call_main_coroutine_start_handlers(zend_coroutine_t *ma
 /* Whether EG(exception) is the cancellation of the main coroutine: an exit() or an uncaught exception elsewhere has ended
  * the script. That the main coroutine ends by it is no failure, and nobody is told. */
 ZEND_API bool zend_async_is_main_cancelled(void);
+
+/* Whether a fatal error raised now ends only the current coroutine: see ZEND_ASYNC_SCOPE_F_FAILS_ALONE. Not one of the
+ * scheduler or the event loop, which run on the stack of any coroutine, nor one of a coroutine that the end of the
+ * script unwinds. */
+ZEND_API bool zend_async_is_fatal_local(void);
 
 /* Future API Functions */
 #define ZEND_ASYNC_NEW_FUTURE(thread_safe) zend_async_new_future_fn(thread_safe, 0)

@@ -492,6 +492,15 @@ PHP_RSHUTDOWN_FUNCTION(basic) /* {{{ */
 }
 /* }}} */
 
+PHPAPI void php_basic_abandon_calls(void)
+{
+	BG(serialize_lock) = 0;
+	memset(&BG(serialize), 0, sizeof(BG(serialize)));
+	memset(&BG(unserialize), 0, sizeof(BG(unserialize)));
+	BG(user_compare_fci) = empty_fcall_info;
+	BG(user_compare_fci_cache) = empty_fcall_info_cache;
+}
+
 /* Called from php_request_startup(), before any request data is processed. */
 PHPAPI void php_basic_early_rinit(void)
 {
