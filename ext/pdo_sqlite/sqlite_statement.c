@@ -47,8 +47,11 @@ static int pdo_sqlite_stmt_dtor(pdo_stmt_t *stmt)
 		/* If the conn has a cache, the stmt is clean (not in error state),
 		 * and we have a SQL key for it, try to put it back instead of
 		 * finalizing. Cache may evict an LRU peer — that one gets finalized
-		 * via its driver_data_dtor. */
-		if (S->H->stmt_cache != NULL && S->query != NULL && !S->do_not_cache) {
+		 * via its driver_data_dtor.
+		 * The key is checked first: only a pool slot has one, and it outlives its
+		 * statements. Any other H is freed with the PDO object, which the garbage
+		 * collector may free before the statement. */
+		if (S->query != NULL && !S->do_not_cache && S->H->stmt_cache != NULL) {
 			sqlite3_reset(S->stmt);
 			sqlite3_clear_bindings(S->stmt);
 
