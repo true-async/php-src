@@ -122,6 +122,7 @@ typedef struct _zend_fiber_vm_state {
 	JMP_BUF *bailout;
 	zend_execute_data *unwinding_frame;
 	zend_fiber *active_fiber;
+	zend_call_mark *call_marks;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	void *stack_base;
 	void *stack_limit;
@@ -142,6 +143,7 @@ static zend_always_inline void zend_fiber_capture_vm_state(zend_fiber_vm_state *
 	state->bailout = EG(bailout);
 	state->unwinding_frame = ZEND_ASYNC_G(unwinding_frame);
 	state->active_fiber = EG(active_fiber);
+	state->call_marks = EG(call_marks);
 #ifdef ZEND_CHECK_STACK_LIMIT
 	state->stack_base = EG(stack_base);
 	state->stack_limit = EG(stack_limit);
@@ -162,6 +164,7 @@ static zend_always_inline void zend_fiber_restore_vm_state(zend_fiber_vm_state *
 	EG(bailout) = state->bailout;
 	ZEND_ASYNC_G(unwinding_frame) = state->unwinding_frame;
 	EG(active_fiber) = state->active_fiber;
+	EG(call_marks) = state->call_marks;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	EG(stack_base) = state->stack_base;
 	EG(stack_limit) = state->stack_limit;
@@ -523,6 +526,8 @@ ZEND_API void zend_fiber_switch_context(zend_fiber_transfer *transfer)
 	EG(error_handling) = EH_NORMAL;
 	EG(exception_class) = NULL;
 	ZEND_ASYNC_G(unwinding_frame) = NULL;
+	/* The marks of this fiber stay on, as those of a call that a nested one interrupts. */
+	EG(call_marks) = NULL;
 
 	to->status = ZEND_FIBER_STATUS_RUNNING;
 
@@ -720,13 +725,7 @@ static zend_always_inline zend_fiber_transfer zend_fiber_switch_to(
 		ZVAL_NULL(&transfer.value);
 	}
 
-	/* The marks of this fiber stay on, as those of a call that a nested one interrupts. */
-	zend_call_mark *marks = EG(call_marks);
-	EG(call_marks) = NULL;
-
 	zend_fiber_switch_context(&transfer);
-
-	EG(call_marks) = marks;
 
 	/* Forward bailout into current fiber. */
 	if (UNEXPECTED(transfer.flags & ZEND_FIBER_TRANSFER_FLAG_BAILOUT)) {
@@ -1410,10 +1409,24 @@ ZEND_API void zend_fiber_suspend(zend_fiber *fiber, zval *value, zval *return_va
 	zend_fiber_delegate_transfer_result(&transfer, EG(current_execute_data), return_value);
 }
 
+/* Whether another extension has made the running fiber: it switches fibers without the scheduler, and a Fiber made in it
+ * is no coroutine but switches the same way. So does one made in such a Fiber. */
+static bool zend_fiber_is_in_foreign_context(void)
+{
+	const zend_fiber_context *context = EG(current_fiber_context);
+
+	return context != EG(main_fiber_context) && context->kind != ZEND_ASYNC_GET_CE(ZEND_ASYNC_CLASS_COROUTINE);
+}
+
 static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 {
 	zend_fiber *fiber = emalloc(sizeof(zend_fiber));
 	memset(fiber, 0, sizeof(zend_fiber));
+
+	if ((ZEND_ASYNC_IS_READY || ZEND_ASYNC_IS_ACTIVE) && UNEXPECTED(zend_fiber_is_in_foreign_context())) {
+		zend_object_std_init(&fiber->std, ce);
+		return &fiber->std;
+	}
 
 	if (UNEXPECTED(ZEND_ASYNC_IS_READY)) {
 		ZEND_ASYNC_SCHEDULER_LAUNCH();
@@ -1888,7 +1901,7 @@ ZEND_METHOD(Fiber, suspend)
 
 	zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
-	if (EXPECTED(coroutine)) {
+	if (EXPECTED(coroutine && !EG(active_fiber))) {
 		if (UNEXPECTED(!ZEND_COROUTINE_IS_FIBER(coroutine))) {
 			zend_throw_error(zend_ce_fiber_error, "Cannot suspend outside of a fiber");
 			RETURN_THROWS();
@@ -2127,15 +2140,11 @@ ZEND_METHOD(Fiber, getCurrent)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
-
-	if (EXPECTED(coroutine) && ZEND_COROUTINE_IS_FIBER(coroutine)) {
-		zend_fiber *fiber = coroutine->extended_data;
-		RETURN_OBJ_COPY(&fiber->std);
-	} else if (EXPECTED(coroutine)) {
-		RETURN_NULL();
-	}
-
 	zend_fiber *fiber = EG(active_fiber);
+
+	if (EXPECTED(!fiber && coroutine && ZEND_COROUTINE_IS_FIBER(coroutine))) {
+		fiber = coroutine->extended_data;
+	}
 
 	if (!fiber) {
 		RETURN_NULL();

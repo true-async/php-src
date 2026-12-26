@@ -32,6 +32,7 @@ $fiber->resume();
 --EXPECTF--
 <!-- init '%s' -->
 <file '%s'>
+<!-- alloc: %s -->
   <!-- init Fiber::__construct() -->
   <Fiber::__construct>
   </Fiber::__construct>
@@ -49,7 +50,6 @@ int(1)
       <!-- init Fiber::suspend() -->
       <Fiber::suspend>
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
       </Fiber::start>
       <Fiber::__construct>
       </Fiber::__construct>
@@ -64,12 +64,10 @@ int(2)
           </var_dump>
           <Fiber::suspend>
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
           </Fiber::start>
           <!-- init Fiber::resume() -->
           <Fiber::resume>
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
           </Fiber::suspend>
           <var_dump>
             <!-- init class@anonymous::__debugInfo() -->
@@ -80,7 +78,20 @@ Fatal error: __debugInfo() must return an array in %s on line %d
           </var_dump>
         </{closure:%s:%d}>
 <!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<init '%s'>
+<!-- switching from fiber %s to %s -->
+      </Fiber::suspend>
+    </{closure:%s:%d}>
+<!-- switching from fiber %s to %s -->
 <returned '%s'>
 <!-- destroy: %s -->
-      </Fiber::resume>
-    </file '%s'>
+<!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<returned '%s'>
+<!-- destroy: %s -->
+<!-- switching from fiber %s to %s -->
+<returned '%s'>
+<!-- destroy: %s -->
+  </Fiber::resume>
+</file '%s'>

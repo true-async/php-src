@@ -24,6 +24,7 @@ $fiber->start();
 --EXPECTF--
 <!-- init '%s' -->
 <file '%s'>
+<!-- alloc: %s -->
   <!-- init Fiber::__construct() -->
   <Fiber::__construct>
   </Fiber::__construct>
@@ -41,15 +42,20 @@ int(1)
       <!-- init Fiber::suspend() -->
       <Fiber::suspend>
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
       </Fiber::start>
     </file '%s'>
 <!-- switching from fiber %s to %s -->
-<destroying '%s'>
+<init '%s'>
+<!-- switching from fiber %s to %s -->
     <!-- Exception: GracefulExit -->
   </Fiber::suspend>
   <!-- Exception: GracefulExit -->
 </{closure:%s:%d}>
 <!-- switching from fiber %s to %s -->
-<destroyed '%s'>
+<!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<returned '%s'>
+<!-- destroy: %s -->
+<!-- switching from fiber %s to %s -->
+<returned '%s'>
 <!-- destroy: %s -->
