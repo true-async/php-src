@@ -45,6 +45,7 @@
 #include "zend_API.h"
 #include "zend_strtod.h"
 #include "zend_exceptions.h"
+#include "zend_async_API.h"
 #include "zend_virtual_cwd.h"
 
 #define YYCTYPE   unsigned char
@@ -634,14 +635,39 @@ static zend_op_array *zend_compile(zend_function_type type)
 {
 	zend_op_array *op_array = NULL;
 	bool original_in_compilation = CG(in_compilation);
+	/* For a fatal error in the middle. An error handler may have called this in the middle of another compilation. */
+	const zend_oparray_context original_oparray_context = CG(context);
+	const zend_file_context original_file_context = CG(file_context);
+	zend_op_array *const original_active_op_array = CG(active_op_array);
+	HashTable *const original_memoized_exprs = CG(memoized_exprs);
+	const zend_memoize_mode original_memoize_mode = CG(memoize_mode);
+	const int original_short_circuiting_opnums = zend_stack_count(&CG(short_circuiting_opnums));
 
 	CG(in_compilation) = 1;
 	CG(ast) = NULL;
 	CG(ast_arena) = zend_arena_create(1024 * 32);
 
-	if (!zendparse()) {
-		op_array = zend_compile_ast_internal(type);
-	}
+	zend_try_unwinding {
+		if (!zendparse()) {
+			op_array = zend_compile_ast_internal(type);
+		}
+	} zend_catch_unwinding {
+		/* Else the error came from the parser. */
+		if (CG(context).op_array != original_oparray_context.op_array) {
+			zend_oparray_context_end(&original_oparray_context);
+			zend_file_context_end(&original_file_context);
+		}
+
+		CG(active_op_array) = original_active_op_array;
+		CG(active_class_entry) = NULL;
+		CG(memoized_exprs) = original_memoized_exprs;
+		CG(memoize_mode) = original_memoize_mode;
+		CG(short_circuiting_opnums).top = original_short_circuiting_opnums;
+		zend_stack_clean(&CG(loop_var_stack), NULL, true);
+		zend_stack_clean(&CG(delayed_oplines_stack), NULL, true);
+		/* The compiler may have been about to replace a part that it has freed. The values in it are lost. */
+		CG(ast) = NULL;
+	} zend_end_try_unwinding();
 
 	zend_ast_destroy(CG(ast));
 	zend_arena_destroy(CG(ast_arena));

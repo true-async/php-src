@@ -41,6 +41,7 @@
 #include "zend_frameless_function.h"
 #include "zend_property_hooks.h"
 #include "zend_partial.h"
+#include "zend_async_API.h"
 
 #define SET_NODE(target, src) do { \
 		target ## _type = (src)->op_type; \
@@ -1320,7 +1321,10 @@ ZEND_API zend_result do_bind_function(zend_function *func, const zval *lcname) /
 {
 	zend_function *added_func = zend_hash_add_ptr(EG(function_table), Z_STR_P(lcname), func);
 	if (UNEXPECTED(!added_func)) {
-		do_bind_function_error(Z_STR_P(lcname), &func->op_array, false);
+		zend_try_unwinding {
+			do_bind_function_error(Z_STR_P(lcname), &func->op_array, false);
+		} zend_catch_unwinding {
+		} zend_end_try_unwinding();
 		return FAILURE;
 	}
 
@@ -1351,7 +1355,10 @@ ZEND_API zend_class_entry *zend_bind_class_in_slot(
 	if (UNEXPECTED(!success)) {
 		zend_class_entry *old_class = zend_hash_find_ptr(EG(class_table), Z_STR_P(lcname));
 		ZEND_ASSERT(old_class);
-		zend_class_redeclaration_error(E_COMPILE_ERROR, old_class);
+		zend_try_unwinding {
+			zend_class_redeclaration_error(E_COMPILE_ERROR, old_class);
+		} zend_catch_unwinding {
+		} zend_end_try_unwinding();
 		return NULL;
 	}
 
@@ -1387,7 +1394,10 @@ ZEND_API zend_result do_bind_class(zval *lcname, zend_string *lc_parent_name) /*
 	if (UNEXPECTED(!zv)) {
 		const zend_class_entry *ce = zend_hash_find_ptr(EG(class_table), Z_STR_P(lcname));
 		ZEND_ASSERT(ce);
-		zend_class_redeclaration_error(E_COMPILE_ERROR, ce);
+		zend_try_unwinding {
+			zend_class_redeclaration_error(E_COMPILE_ERROR, ce);
+		} zend_catch_unwinding {
+		} zend_end_try_unwinding();
 		return FAILURE;
 	}
 

@@ -1517,6 +1517,10 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 
 			if (EXPECTED(!is_local)) {
 				EG(exit_status) = zend_mm_max_allocs_hit() ? ZEND_MM_MAX_ALLOCS_EXIT_STATUS : 255;
+			} else {
+				/* error_get_last() keeps the backtrace until the next fatal error, and with it what the coroutine held. */
+				zval_ptr_dtor(&EG(last_fatal_error_backtrace));
+				ZVAL_UNDEF(&EG(last_fatal_error_backtrace));
 			}
 			if (module_initialized) {
 				if (!PG(display_errors) &&
@@ -1546,12 +1550,20 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 						zend_throw_unwind_exit();
 						break;
 					}
+					/* The compiler cannot return: the bailout ends where the exit can begin, see zend_try_unwinding. */
+					if (UNEXPECTED(is_local && zend_unwinding_starts())) {
+						zend_bailout();
+						return;
+					}
 					if (CG(in_compilation) && (type == E_COMPILE_ERROR || type == E_PARSE)) {
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
 						 * If code is compiled during shutdown, we need to make sure the compiler is reset to a clean state,
 						 * otherwise this will lead to incorrect compilation during shutdown.
-						 * We don't do a full re-initialization via init_compiler() because that will also reset streams and resources. */
-						shutdown_compiler();
+						 * We don't do a full re-initialization via init_compiler() because that will also reset streams and resources.
+						 * shutdown_compiler() destroys what the classes need that other coroutines are linking. */
+						if (EXPECTED(!is_local)) {
+							shutdown_compiler();
+						}
 						zend_init_compiler_data_structures();
 					}
 					zend_bailout();

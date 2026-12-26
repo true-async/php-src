@@ -23,6 +23,7 @@
 #include "ZendAccelerator.h"
 #include "zend_API.h"
 #include "zend_closures.h"
+#include "zend_exceptions.h"
 #include "zend_extensions.h"
 #include "zend_modules.h"
 #include "zend_shared_alloc.h"
@@ -1021,6 +1022,13 @@ ZEND_FUNCTION(opcache_compile_file)
 			EG(current_execute_data) = orig_execute_data;
 			zend_error(E_WARNING, ACCELERATOR_PRODUCT_NAME " could not compile file %s", ZSTR_VAL(handle.filename));
 		} zend_end_try();
+
+		/* In a coroutine that fails alone the error is an exit, see zend_try_unwinding. */
+		if (EG(exception) != NULL && zend_is_unwind_exit(EG(exception)) && ZEND_HAS_OOM()) {
+			zend_clear_exception();
+			EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+			zend_error(E_WARNING, ACCELERATOR_PRODUCT_NAME " could not compile file %s", ZSTR_VAL(handle.filename));
+		}
 	}
 
 	CG(compiler_options) = orig_compiler_options;

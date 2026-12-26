@@ -1103,6 +1103,14 @@ ZEND_API ZEND_COLD zend_result zend_exception_error(zend_object *ex, int severit
 /* }}} */
 
 ZEND_NORETURN void zend_exception_uncaught_error(const char *format, ...) {
+	/* A fatal error of an autoloader, which has been reported, unwinds the coroutine and goes on past the linking. */
+	if (zend_is_unwind_exit(EG(exception)) && ZEND_HAS_OOM() && zend_async_is_fatal_local()) {
+		zend_clear_exception();
+		EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+		zend_unwinding_starts();
+		zend_bailout();
+	}
+
 	va_list va;
 	va_start(va, format);
 	zend_string *prefix = zend_vstrpprintf(0, format, va);

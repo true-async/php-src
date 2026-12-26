@@ -341,8 +341,12 @@ typedef struct _zend_oparray_context {
 /* Class cannot be serialized or unserialized             |     |     |     */
 #define ZEND_ACC_NOT_SERIALIZABLE        (1 << 29) /*  X  |     |     |     */
 /*                                                        |     |     |     */
-/* Class Flags 2 (ce_flags2) (unused: 0-31)               |     |     |     */
+/* Class Flags 2 (ce_flags2) (unused: 0-30)               |     |     |     */
 /* =========================                              |     |     |     */
+/*                                                        |     |     |     */
+/* Linking has begun to change the class. It cannot begin |     |     |     */
+/* again if a fatal error ends it.                        |     |     |     */
+#define ZEND_ACC2_LINKING_BEGUN          (1u << 31) /* X  |     |     |     */
 /*                                                        |     |     |     */
 /* #define ZEND_ACC2_EXAMPLE             (1 << 0)      X  |     |     |     */
 /*                                                        |     |     |     */

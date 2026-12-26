@@ -3544,7 +3544,17 @@ static zend_class_entry *zend_lazy_class_load(const zend_class_entry *pce)
 		} while (0)
 #endif
 
-ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
+/* What a fatal error has left of a class may lack anything, and linking it again crashes. */
+static void zend_check_linking_not_begun(const zend_class_entry *ce) /* {{{ */
+{
+	if (UNEXPECTED(ce->ce_flags2 & ZEND_ACC2_LINKING_BEGUN)) {
+		zend_error_noreturn(E_ERROR, "Cannot declare %s %pS, an earlier declaration of it has not ended",
+			zend_get_object_type(ce), ce->name);
+	}
+}
+/* }}} */
+
+static zend_class_entry *zend_do_link_class_now(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
 {
 	/* Load parent/interface dependencies first, so we can still gracefully abort linking
 	 * with an exception and remove the class from the class table. This is only possible
@@ -3577,6 +3587,7 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 		}
 		is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
 	}
+	zend_check_linking_not_begun(ce);
 
 	if (ce->parent_name) {
 		parent = zend_fetch_class_by_name(
@@ -3689,6 +3700,7 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 			zv = zend_hash_find_known_hash(CG(class_table), key);
 			Z_CE_P(zv) = ce;
 		}
+		ce->ce_flags2 |= ZEND_ACC2_LINKING_BEGUN;
 
 		if (CG(unlinked_uses)) {
 			zend_hash_index_del(CG(unlinked_uses), (zend_ulong)(uintptr_t) ce);
@@ -3900,6 +3912,21 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 }
 /* }}} */
 
+ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
+{
+	zend_class_entry *linked = NULL;
+
+	zend_try_unwinding {
+		linked = zend_do_link_class_now(ce, lc_parent_name, key);
+	} zend_catch_unwinding {
+		/* A class of opcache is linked as a copy, so the next one that declares it starts anew. */
+		Z_CE_P(zend_hash_find_known_hash(CG(class_table), key)) = ce;
+	} zend_end_try_unwinding();
+
+	return linked;
+}
+/* }}} */
+
 /* Check whether early binding is prevented due to unresolved types in inheritance checks. */
 static inheritance_status zend_can_early_bind(zend_class_entry *ce, const zend_class_entry *parent_ce) /* {{{ */
 {
@@ -3997,6 +4024,8 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 	inheritance_status status;
 	zend_class_entry *proto = NULL;
 	zend_class_entry *orig_linking_class;
+	zend_class_entry *const orig_ce = ce;
+	zend_string *const rtd_key = delayed_early_binding ? ((Bucket *) delayed_early_binding)->key : NULL;
 
 	if (ce->ce_flags & ZEND_ACC_LINKED) {
 		ZEND_ASSERT(ce->parent == NULL);
@@ -4006,6 +4035,8 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 		zend_observer_class_linked_notify(ce, lcname);
 		return ce;
 	}
+
+	zend_check_linking_not_begun(ce);
 
 	uint32_t is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
 	UPDATE_IS_CACHEABLE(parent_ce);
@@ -4042,6 +4073,7 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 		if (UNEXPECTED(!register_early_bound_ce(delayed_early_binding, lcname, ce))) {
 			return NULL;
 		}
+		ce->ce_flags2 |= ZEND_ACC2_LINKING_BEGUN;
 
 		orig_linking_class = CG(current_linking_class);
 		CG(current_linking_class) = is_cacheable ? ce : NULL;
@@ -4076,6 +4108,18 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 			if (!orig_record_errors) {
 				EG(record_errors) = false;
 				zend_free_recorded_errors();
+			}
+			/* The next one that declares the class has to meet the error, not that the name is in use. */
+			if (ZEND_ASYNC_G(is_unwinding)) {
+				HashTable *const table = CG(class_table);
+
+				if (rtd_key != NULL) {
+					zval *zv = zend_hash_find_known_hash(table, lcname);
+					Z_CE_P(zv) = orig_ce;
+					zend_hash_set_bucket_key(table, (Bucket *) zv, rtd_key);
+				} else if (EXPECTED(Z_PTR(table->arData[table->nNumUsed - 1].val) == ce)) {
+					zend_hash_discard(table, table->nNumUsed - 1);
+				}
 			}
 			zend_bailout();
 		} zend_end_try();
