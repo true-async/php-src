@@ -1322,6 +1322,10 @@ ZEND_API void zend_bailout_take_back(zend_execute_data *frame)
 	EG(current_execute_data) = frame;
 	CG(unclean_shutdown) = false;
 	gc_protect(false);
+
+	if (UNEXPECTED(ZEND_OBSERVER_ENABLED)) {
+		zend_observer_fcall_end_cut(frame);
+	}
 }
 
 ZEND_API void zend_bailout_survived(zend_execute_data *frame)
