@@ -2182,6 +2182,11 @@ ZEND_API void zend_unwinding_caught(const zend_unwinding *unwinding)
 	EG(call_marks) = unwinding->call_marks;
 	CG(current_linking_class) = unwinding->linking_class;
 
+	/* What the class that is being linked still needs: the next one that is linked would load that. */
+	if (CG(delayed_autoloads) != NULL) {
+		zend_hash_clean(CG(delayed_autoloads));
+	}
+
 	/* What the code has left behind is no leak, and what it has recorded has been reported with the error. */
 	EG(flags) |= EG_FLAGS_BAILOUT_SURVIVED;
 

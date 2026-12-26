@@ -1339,6 +1339,9 @@ ZEND_API void zend_bailout_survived(zend_execute_data *frame)
 	EG(exception_class) = NULL;
 	EG(fake_scope) = NULL;
 	CG(current_linking_class) = NULL;
+	if (CG(delayed_autoloads) != NULL) {
+		zend_hash_clean(CG(delayed_autoloads));
+	}
 	php_basic_abandon_calls();
 
 	/* What other coroutines may wait for */
