@@ -23,6 +23,10 @@ extern zend_module_entry sqlite3_module_entry;
 ZEND_BEGIN_MODULE_GLOBALS(sqlite3)
 	char *extension_dir;
 	int dbconfig_defensive;
+	/* A fatal error in a callback, kept until SQLite has returned: see php_sqlite3_rethrow_bailout() */
+	bool bailout;
+	/* A collation failed, so what the statement has compared is in no order: see php_sqlite3_undo_unordered() */
+	bool unordered;
 ZEND_END_MODULE_GLOBALS(sqlite3)
 
 #if defined(ZTS) && defined(COMPILE_DL_SQLITE3)
