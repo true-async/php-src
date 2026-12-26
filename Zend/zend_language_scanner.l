@@ -882,10 +882,30 @@ zend_op_array *compile_string(zend_string *source_string, const char *filename, 
 			break;
 	}
 
-	op_array = zend_compile(ZEND_EVAL_CODE);
+	/* As in compile_file(): the error handler must not run, and wait, in the middle of the compilation. */
+	bool orig_record_errors = EG(record_errors);
+	if (!orig_record_errors) {
+		zend_begin_record_errors();
+	}
+
+	zend_try {
+		op_array = zend_compile(ZEND_EVAL_CODE);
+	} zend_catch {
+		/* What the shutdown functions report is not to be recorded. */
+		if (!orig_record_errors) {
+			EG(record_errors) = false;
+			zend_free_recorded_errors();
+		}
+		zend_bailout();
+	} zend_end_try();
 
 	zend_restore_lexical_state(&original_lex_state);
 	zval_ptr_dtor(&tmp);
+
+	if (!orig_record_errors) {
+		zend_emit_recorded_errors();
+		zend_free_recorded_errors();
+	}
 
 	return op_array;
 }

@@ -3343,7 +3343,11 @@ static void load_delayed_classes(const zend_class_entry *ce) {
 			!= HASH_KEY_NON_EXISTENT) {
 		zend_string_addref(name);
 		zend_hash_del(delayed_autoloads, name);
+		/* The errors recorded for this class are not of the code that the autoloader runs. */
+		zend_err_buf errors = EG(errors);
+		memset(&EG(errors), 0, sizeof(EG(errors)));
 		zend_lookup_class(name);
+		EG(errors) = errors;
 		zend_string_release(name);
 		if (EG(exception)) {
 			zend_exception_uncaught_error(
