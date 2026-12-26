@@ -1523,6 +1523,17 @@ static void zend_exception_handler_call_event(zend_call_mark *mark, zend_call_ma
 	}
 }
 
+ZEND_API bool zend_is_in_user_exception_handler(void)
+{
+	for (const zend_call_mark *mark = EG(call_marks); mark != NULL; mark = mark->prev) {
+		if (mark->flags == NULL && mark->handler == zend_exception_handler_call_event) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 ZEND_API ZEND_COLD void zend_error_zstr_at(
 		int orig_type, zend_string *error_filename, uint32_t error_lineno, zend_string *message)
 {
@@ -2082,15 +2093,16 @@ ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handl
 			zend_handle_delayed_oom();
 		}
 		if (UNEXPECTED(EG(exception))) {
-			if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF) {
+			if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF && !zend_async_is_main_cancelled()) {
 				zend_user_exception_handler();
 			}
 
 			// If we are inside a coroutine,
 			// we do not call the final error handler,
-			// as the exception will be handled higher up in the method ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN
-			if (false == ZEND_ASYNC_CURRENT_COROUTINE && EG(exception)) {
-				ret = zend_exception_error(EG(exception), E_ERROR);
+			// as the exception will be handled higher up in the method ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN.
+			// No further file is executed, as after an exception that is reported here.
+			if (EG(exception)) {
+				ret = ZEND_ASYNC_CURRENT_COROUTINE == NULL ? zend_exception_error(EG(exception), E_ERROR) : FAILURE;
 			}
 		}
 		zend_destroy_static_vars(op_array);

@@ -238,10 +238,12 @@ static int network_async_poll_now(php_pollfd *ufds, unsigned int nfds, int timeo
 }
 
 /* A coroutine that is bailing out or has finished: exit() and a bailout destroy what it still
- * holds, and a destructor that waits from there must not suspend it. */
+ * holds, and a destructor that waits from there must not suspend it. An exception handler of its
+ * scope, which runs in the finished coroutine too, waits as any code. */
 static zend_always_inline bool network_async_cannot_suspend(const zend_coroutine_t *coroutine)
 {
-	return ZEND_COROUTINE_IS_BAILOUT(coroutine) || ZEND_COROUTINE_IS_FINISHED(coroutine);
+	return ZEND_COROUTINE_IS_BAILOUT(coroutine)
+		|| (ZEND_COROUTINE_IS_FINISHED(coroutine) && !ZEND_COROUTINE_IS_IN_HANDLER(coroutine));
 }
 
 /**
