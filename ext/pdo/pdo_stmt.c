@@ -2088,7 +2088,8 @@ static HashTable *dbstmt_get_gc(zend_object *object, zval **gc_data, int *gc_cou
 zend_object_handlers pdo_dbstmt_object_handlers;
 zend_object_handlers pdo_row_object_handlers;
 
-PDO_API void php_pdo_free_statement(pdo_stmt_t *stmt)
+/* Releases what the statement has in the driver and in its connection. */
+static void pdo_stmt_close(pdo_stmt_t *stmt)
 {
 	if (stmt->bound_params) {
 		zend_hash_destroy(stmt->bound_params);
@@ -2109,6 +2110,36 @@ PDO_API void php_pdo_free_statement(pdo_stmt_t *stmt)
 	if (stmt->methods && stmt->methods->dtor) {
 		stmt->methods->dtor(stmt);
 	}
+	stmt->methods = NULL;
+}
+
+void pdo_pool_close_statements(pdo_dbh_t *conn)
+{
+	pdo_pool_mark_broken(conn);
+
+	for (uint32_t i = 1; i < EG(objects_store).top && conn->pool_slot_refcount > 0; i++) {
+		zend_object *object = EG(objects_store).object_buckets[i];
+
+		if (!IS_OBJ_VALID(object) || object->handlers != &pdo_dbstmt_object_handlers
+			|| php_pdo_stmt_fetch_object(object)->pooled_conn != conn) {
+			continue;
+		}
+
+		pdo_stmt_t *stmt = php_pdo_stmt_fetch_object(object);
+		/* The driver may read the rest of a result, and wait for it. */
+		GC_ADDREF(object);
+		pdo_stmt_close(stmt);
+		stmt->pooled_conn = NULL;
+		/* Whoever still has the object gets an exception from its methods. */
+		stmt->dbh = NULL;
+		conn->pool_slot_refcount--;
+		OBJ_RELEASE(object);
+	}
+}
+
+PDO_API void php_pdo_free_statement(pdo_stmt_t *stmt)
+{
+	pdo_stmt_close(stmt);
 
 	if (stmt->pooled_conn != NULL) {
 		pdo_dbh_t *pconn = stmt->pooled_conn;

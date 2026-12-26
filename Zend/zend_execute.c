@@ -4337,7 +4337,9 @@ ZEND_API ZEND_COLD void ZEND_FASTCALL zend_fcall_interrupt(zend_execute_data *ca
 	zend_atomic_bool_store_ex(&EG(vm_interrupt), false);
 	if (zend_atomic_bool_load_ex(&EG(timed_out))) {
 		zend_timeout();
-	} else if (ZEND_HAS_OOM()) {
+	}
+
+	if (ZEND_HAS_OOM()) {
 		zend_handle_delayed_oom();
 	} else if (zend_interrupt_function) {
 		zend_interrupt_function(call);
@@ -5378,6 +5380,22 @@ void zend_once_file_end(zend_op_array *op_array)
 	zend_once_file *file = (zend_once_file *) op_array->prototype;
 	op_array->prototype = NULL;
 	zend_once_file_finish(file);
+}
+
+void zend_once_files_abandon(void)
+{
+	zval *state;
+
+	ZEND_HASH_MAP_FOREACH_VAL(&EG(included_files), state) {
+		if (UNEXPECTED(Z_TYPE_P(state) == IS_PTR)) {
+			zend_once_file *file = Z_PTR_P(state);
+
+			if (file->once.coroutine == ZEND_ASYNC_CURRENT_COROUTINE) {
+				ZVAL_NULL(state);
+				ZEND_ASYNC_ONCE_END(&file->once);
+			}
+		}
+	} ZEND_HASH_FOREACH_END();
 }
 
 /* Another coroutine that runs the file may have declared only a part of it yet. */

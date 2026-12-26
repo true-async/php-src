@@ -2111,7 +2111,7 @@ static int zend_jit_interrupt_handler_stub(zend_jit_ctx *jit)
 	ir_STORE(jit_EG(vm_interrupt), ir_CONST_U8(0));
 	if_timeout = ir_IF(ir_EQ(ir_LOAD_U8(jit_EG(timed_out)), ir_CONST_U8(0)));
 	ir_IF_FALSE(if_timeout);
-	ir_CALL(IR_VOID, ir_CONST_FUNC(zend_timeout)); // noreturn
+	ir_CALL(IR_VOID, ir_CONST_FUNC(zend_timeout)); // may return with a delayed error
 	ir_MERGE_WITH_EMPTY_TRUE(if_timeout);
 
 	// if (ZEND_HAS_OOM()) {

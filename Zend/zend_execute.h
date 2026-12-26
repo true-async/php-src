@@ -48,6 +48,8 @@ ZEND_API void zend_execute(zend_op_array *op_array, zval *return_value);
 ZEND_API void execute_ex(zend_execute_data *execute_data);
 /* The op_array of a file of include_once is destroyed: other coroutines need not wait for the file any more. */
 void zend_once_file_end(zend_op_array *op_array);
+/* A fatal error has ended the current coroutine: the files that it was in do not end. */
+void zend_once_files_abandon(void);
 ZEND_API void execute_internal(zend_execute_data *execute_data, zval *return_value);
 ZEND_API bool zend_is_valid_class_name(const zend_string *name);
 ZEND_API zend_class_entry *zend_lookup_class(zend_string *name);
@@ -528,7 +530,9 @@ ZEND_API ZEND_COLD void ZEND_FASTCALL zend_cannot_pass_by_reference_ex(const zen
 
 ZEND_API void zend_set_timeout(zend_long seconds, bool reset_signals);
 ZEND_API void zend_unset_timeout(void);
-ZEND_API ZEND_NORETURN void ZEND_FASTCALL zend_timeout(void);
+/* Returns only in a coroutine: with a delayed error to be handled if it fails alone, see ZEND_HAS_OOM(), or with none if
+ * the time limit is that of a request which does not run now. */
+ZEND_API void ZEND_FASTCALL zend_timeout(void);
 ZEND_API zend_class_entry *zend_fetch_class(zend_string *class_name, uint32_t fetch_type);
 ZEND_API zend_class_entry *zend_fetch_class_with_scope(zend_string *class_name, uint32_t fetch_type, zend_class_entry *scope);
 ZEND_API zend_class_entry *zend_fetch_class_by_name(zend_string *class_name, zend_string *lcname, uint32_t fetch_type);

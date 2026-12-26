@@ -4061,7 +4061,9 @@ static zend_never_inline ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_FUNC_CCONV 
 #endif
 	if (zend_atomic_bool_load_ex(&EG(timed_out))) {
 		zend_timeout();
-	} else if (ZEND_HAS_OOM()) {
+	}
+
+	if (ZEND_HAS_OOM()) {
 		zend_handle_delayed_oom();
 		EG(opline_before_exception) = NULL;
 		HANDLE_EXCEPTION();
@@ -56997,7 +56999,9 @@ static zend_never_inline ZEND_OPCODE_HANDLER_RET ZEND_OPCODE_HANDLER_CCONV  zend
 #endif
 	if (zend_atomic_bool_load_ex(&EG(timed_out))) {
 		zend_timeout();
-	} else if (ZEND_HAS_OOM()) {
+	}
+
+	if (ZEND_HAS_OOM()) {
 		zend_handle_delayed_oom();
 		EG(opline_before_exception) = NULL;
 		HANDLE_EXCEPTION();

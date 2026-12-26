@@ -1299,7 +1299,9 @@ cleanup_args:
 	if (UNEXPECTED(zend_atomic_bool_exchange_ex(&EG(vm_interrupt), false))) {
 		if (zend_atomic_bool_load_ex(&EG(timed_out))) {
 			zend_timeout();
-		} else if (ZEND_HAS_OOM()) {
+		}
+
+		if (ZEND_HAS_OOM()) {
 			zend_handle_delayed_oom();
 			zval_ptr_dtor(fci->retval);
 			ZVAL_UNDEF(fci->retval);
@@ -1699,7 +1701,7 @@ ZEND_API zend_result zend_eval_string_ex(const char *str, zval *retval_ptr, cons
 
 static void zend_set_timeout_ex(zend_long seconds, bool reset_signals);
 
-ZEND_API ZEND_NORETURN void ZEND_FASTCALL zend_timeout(void) /* {{{ */
+ZEND_API void ZEND_FASTCALL zend_timeout(void) /* {{{ */
 {
 #if defined(PHP_WIN32)
 # ifndef ZTS
@@ -1718,6 +1720,16 @@ ZEND_API ZEND_NORETURN void ZEND_FASTCALL zend_timeout(void) /* {{{ */
 	zend_atomic_bool_store_ex(&EG(timed_out), false);
 	zend_set_timeout_ex(0, true);
 #endif
+
+	if (!zend_async_time_limit_is_mine()) {
+		return;
+	}
+
+	/* It unwinds a coroutine that fails alone, as a memory-limit error does: what the coroutine holds is released. */
+	if (zend_async_is_fatal_local()) {
+		zend_mm_delayed_error_or_panic(true, "Maximum execution time of " ZEND_LONG_FMT " second%s exceeded", EG(timeout_seconds), EG(timeout_seconds) == 1 ? "" : "s");
+		return;
+	}
 
 	zend_error_noreturn(E_ERROR, "Maximum execution time of " ZEND_LONG_FMT " second%s exceeded", EG(timeout_seconds), EG(timeout_seconds) == 1 ? "" : "s");
 }

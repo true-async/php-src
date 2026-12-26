@@ -17,6 +17,7 @@
 #include "php_incomplete_class.h"
 #include "zend_async_API.h"
 #include "zend_portability.h"
+#include "zend_call_marks.h"
 #include "zend_exceptions.h"
 #include "zend_objects.h"
 
@@ -62,10 +63,37 @@ struct php_unserialize_data {
 	var_entries       entries;
 };
 
+/* A running call of unserialize_callback_func */
+typedef struct {
+	zend_call_mark mark;
+	zend_async_once_t once;
+	/* Listed under this name for the others, or NULL */
+	zend_string *lc_name;
+} unserialize_callback_call;
+
+static void unserialize_callback_unlist(unserialize_callback_call *call)
+{
+	zend_hash_del(BG(unserialize_callbacks), call->lc_name);
+	if (zend_hash_num_elements(BG(unserialize_callbacks)) == 0) {
+		zend_array_release(BG(unserialize_callbacks));
+		BG(unserialize_callbacks) = NULL;
+	}
+	ZEND_ASYNC_ONCE_END(&call->once);
+	zend_string_release_ex(call->lc_name, false);
+}
+
+static void unserialize_callback_call_event(zend_call_mark *mark, zend_call_mark_event event)
+{
+	/* A fatal error in the function, and the others go on */
+	if (event == ZEND_CALL_MARK_ABANDON && zend_async_is_fatal_local()) {
+		unserialize_callback_unlist((unserialize_callback_call *) mark);
+	}
+}
+
 /* unserialize_callback_func declares the class, so it runs once at a time for one class: another coroutine waits and
  * looks again. Returns the class if it is there then. Otherwise the caller calls the function, which is listed for the
  * others unless it is a recursion. */
-static zend_class_entry *unserialize_callback_begin(zend_string *class_name, zend_async_once_t *once, bool *listed)
+static zend_class_entry *unserialize_callback_begin(zend_string *class_name, unserialize_callback_call *call)
 {
 	zend_class_entry *ce = NULL;
 	zend_string *lc_name = zend_string_tolower(class_name);
@@ -90,25 +118,21 @@ static zend_class_entry *unserialize_callback_begin(zend_string *class_name, zen
 	if (!BG(unserialize_callbacks)) {
 		BG(unserialize_callbacks) = zend_new_array(8);
 	}
-	ZEND_ASYNC_ONCE_BEGIN(once);
-	*listed = zend_hash_add_ptr(BG(unserialize_callbacks), lc_name, once) != NULL;
+	ZEND_ASYNC_ONCE_BEGIN(&call->once);
+	if (zend_hash_add_ptr(BG(unserialize_callbacks), lc_name, &call->once)) {
+		call->lc_name = zend_string_copy(lc_name);
+		zend_call_mark_add(&call->mark, unserialize_callback_call_event);
+	}
 
 done:
 	zend_string_release_ex(lc_name, false);
 	return ce;
 }
 
-static void unserialize_callback_end(zend_string *class_name, zend_async_once_t *once)
+static void unserialize_callback_end(unserialize_callback_call *call)
 {
-	zend_string *lc_name = zend_string_tolower(class_name);
-
-	zend_hash_del(BG(unserialize_callbacks), lc_name);
-	if (zend_hash_num_elements(BG(unserialize_callbacks)) == 0) {
-		zend_array_release(BG(unserialize_callbacks));
-		BG(unserialize_callbacks) = NULL;
-	}
-	ZEND_ASYNC_ONCE_END(once);
-	zend_string_release_ex(lc_name, false);
+	zend_call_mark_remove(&call->mark);
+	unserialize_callback_unlist(call);
 }
 
 PHPAPI php_unserialize_data_t php_var_unserialize_init(void) {
@@ -1388,10 +1412,10 @@ object ":" uiv ":" ["]	{
 			break;
 		}
 
-		zend_async_once_t callback;
-		bool listed = false;
+		unserialize_callback_call callback;
+		callback.lc_name = NULL;
 		if (UNEXPECTED(zend_async_once_wait_fn != NULL)) {
-			ce = unserialize_callback_begin(class_name, &callback, &listed);
+			ce = unserialize_callback_begin(class_name, &callback);
 			if (ce) {
 				break;
 			}
@@ -1410,8 +1434,8 @@ object ":" uiv ":" ["]	{
 		BG(serialize_lock)--;
 		zval_ptr_dtor(&retval);
 
-		if (listed) {
-			unserialize_callback_end(class_name, &callback);
+		if (callback.lc_name) {
+			unserialize_callback_end(&callback);
 		}
 
 		if (EG(exception)) {

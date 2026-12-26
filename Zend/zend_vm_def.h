@@ -10761,7 +10761,9 @@ ZEND_VM_HELPER(zend_interrupt_helper, ANY, ANY)
 #endif
 	if (zend_atomic_bool_load_ex(&EG(timed_out))) {
 		zend_timeout();
-	} else if (ZEND_HAS_OOM()) {
+	}
+
+	if (ZEND_HAS_OOM()) {
 		zend_handle_delayed_oom();
 		EG(opline_before_exception) = NULL;
 		HANDLE_EXCEPTION();

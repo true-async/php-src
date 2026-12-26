@@ -434,6 +434,11 @@ static void zend_lazy_object_call_handler(zend_call_mark *mark, zend_call_mark_e
 
 	if (event == ZEND_CALL_MARK_ABANDON) {
 		zend_lazy_object_get_info(call->obj)->call = NULL;
+
+		/* The others go on, those who wait for the initializer too. */
+		if (zend_async_is_fatal_local()) {
+			ZEND_ASYNC_ONCE_END(&call->once);
+		}
 	}
 }
 

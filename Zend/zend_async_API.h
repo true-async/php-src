@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.31.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.32.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 31
+#define ZEND_ASYNC_API_VERSION_MINOR 32
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -1071,6 +1071,12 @@ typedef struct {
  */
 #define ZEND_ASYNC_EVENT_F_HIDDEN (1u << 10)
 #define ZEND_ASYNC_EVENT_F_BAILOUT (1u << 11) /* event is in bailout — skip PHP handlers */
+/*
+ * Background event flag: the event may still wake a coroutine, so it counts for deadlock detection, but it does not
+ * keep a script whose coroutines have all ended: an open FileSystemWatcher, a pending signal(), a transfer of
+ * curl_multi_exec(). Set it before start(); ZEND_ASYNC_EVENT_LEAVE_BACKGROUND(ev) takes it back at any time.
+ */
+#define ZEND_ASYNC_EVENT_F_BACKGROUND (1u << 12)
 
 #define ZEND_ASYNC_EVENT_REFERENCE_PREFIX ((uint32_t) 0x80) /* prefix for reference structures */
 
@@ -1124,6 +1130,8 @@ typedef struct {
 #define ZEND_ASYNC_EVENT_SET_HIDDEN(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_HIDDEN)
 #define ZEND_ASYNC_EVENT_CLR_HIDDEN(ev) ((ev)->flags &= ~ZEND_ASYNC_EVENT_F_HIDDEN)
 #define ZEND_ASYNC_EVENT_IS_HIDDEN(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_HIDDEN) != 0)
+#define ZEND_ASYNC_EVENT_SET_BACKGROUND(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_BACKGROUND)
+#define ZEND_ASYNC_EVENT_IS_BACKGROUND(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_BACKGROUND) != 0)
 
 #define ZEND_ASYNC_EVENT_SET_BAILOUT(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_BAILOUT)
 #define ZEND_ASYNC_EVENT_IS_BAILOUT(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_BAILOUT) != 0)
@@ -1575,6 +1583,10 @@ struct _zend_async_scope_s {
  * Such a scope must not be disposed by parent-cascade or automatic flow; the owner is responsible for
  * clearing this flag and calling ZEND_ASYNC_SCOPE_RELEASE when its work is done. */
 #define ZEND_ASYNC_SCOPE_F_OWNER_PINNED (1u << 17)
+/* A fatal error of a coroutine in the scope ends that coroutine alone, with an exception, and the script goes on: a
+ * server outlives the errors of its requests. Set by the owner before anything runs in the scope; the scopes made
+ * under it and the coroutines take it over. */
+#define ZEND_ASYNC_SCOPE_F_FAILS_ALONE (1u << 18)
 
 #define ZEND_ASYNC_SCOPE_IS_CLOSED(scope) (((scope)->event.flags & ZEND_ASYNC_SCOPE_F_CLOSED) != 0)
 #define ZEND_ASYNC_SCOPE_IS_NO_FREE_MEMORY(scope) \
@@ -1591,6 +1603,10 @@ struct _zend_async_scope_s {
 	((scope)->event.flags |= ZEND_ASYNC_SCOPE_F_OWNER_PINNED)
 #define ZEND_ASYNC_SCOPE_CLR_OWNER_PINNED(scope) \
 	((scope)->event.flags &= ~ZEND_ASYNC_SCOPE_F_OWNER_PINNED)
+#define ZEND_ASYNC_SCOPE_FAILS_ALONE(scope) \
+	(((scope)->event.flags & ZEND_ASYNC_SCOPE_F_FAILS_ALONE) != 0)
+#define ZEND_ASYNC_SCOPE_SET_FAILS_ALONE(scope) \
+	((scope)->event.flags |= ZEND_ASYNC_SCOPE_F_FAILS_ALONE)
 #define ZEND_ASYNC_SCOPE_IS_BAILOUT(scope) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(scope)->event)
 #define ZEND_ASYNC_SCOPE_SET_BAILOUT(scope) \
@@ -1804,7 +1820,7 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_SUSPENDED(coroutine) \
 	((coroutine)->waker != NULL && ZEND_ASYNC_WAKER_WAITING((coroutine)->waker))
 
-/* Coroutine flags (bits 13-20, bits 0-12 reserved for event flags) */
+/* Coroutine flags (bits 13-22, bits 0-12 reserved for event flags) */
 #define ZEND_COROUTINE_F_STARTED (1u << 13) /* coroutine is started */
 #define ZEND_COROUTINE_F_CANCELLED (1u << 14) /* coroutine is cancelled */
 #define ZEND_COROUTINE_F_ZOMBIE (1u << 15) /* coroutine is a zombie */
@@ -1814,6 +1830,9 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_F_YIELD (1u << 19) /* coroutine is YIELD */
 #define ZEND_COROUTINE_F_IN_HANDLER \
 	(1u << 20) /* coroutine is finished, and an exception handler of its scope runs in it */
+#define ZEND_COROUTINE_F_FAILS_ALONE (1u << 21) /* see ZEND_ASYNC_SCOPE_F_FAILS_ALONE */
+#define ZEND_COROUTINE_F_CUT_OFF \
+	(1u << 22) /* a fatal error has cut off calls of the coroutine: what they hold is never released */
 
 #define ZEND_COROUTINE_IS_ZOMBIE(coroutine) \
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_ZOMBIE) != 0)
@@ -1859,6 +1878,14 @@ struct _zend_coroutine_s {
 	((coroutine)->event.flags |= ZEND_COROUTINE_F_IN_HANDLER)
 #define ZEND_COROUTINE_CLR_IN_HANDLER(coroutine) \
 	((coroutine)->event.flags &= ~ZEND_COROUTINE_F_IN_HANDLER)
+#define ZEND_COROUTINE_FAILS_ALONE(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_FAILS_ALONE) != 0)
+#define ZEND_COROUTINE_SET_FAILS_ALONE(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_FAILS_ALONE)
+#define ZEND_COROUTINE_IS_CUT_OFF(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_CUT_OFF) != 0)
+#define ZEND_COROUTINE_SET_CUT_OFF(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_CUT_OFF)
 #define ZEND_COROUTINE_IS_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(coroutine)->event)
 #define ZEND_COROUTINE_SET_BAILOUT(coroutine) \
@@ -2265,6 +2292,14 @@ typedef struct {
 	 * avoids the realloc race a shared global vector would have when
 	 * worker threads register lazily from request-shutdown paths. */
 	zend_coroutine_switch_handlers_vector_t main_coroutine_start_handlers;
+
+	/* How many of active_event_count are background events */
+	unsigned int background_event_count;
+
+	/* Whose time limit runs: the scope of the request that has set it, or NULL for a limit of the script. */
+	zend_async_scope_t *time_limit_scope;
+	/* It has passed while another coroutine ran. */
+	bool is_time_limit_passed;
 } zend_async_globals_t;
 
 BEGIN_EXTERN_C()
@@ -2297,6 +2332,7 @@ END_EXTERN_C()
 #define ZEND_ASYNC_IS_SCHEDULER_CONTEXT (ZEND_ASYNC_G(in_scheduler_context) == true)
 #define ZEND_ASYNC_ACTIVE_COROUTINE_COUNT ZEND_ASYNC_G(active_coroutine_count)
 #define ZEND_ASYNC_ACTIVE_EVENT_COUNT ZEND_ASYNC_G(active_event_count)
+#define ZEND_ASYNC_BACKGROUND_EVENT_COUNT ZEND_ASYNC_G(background_event_count)
 #define ZEND_ASYNC_GRACEFUL_SHUTDOWN ZEND_ASYNC_G(graceful_shutdown)
 #define ZEND_ASYNC_EXIT_EXCEPTION ZEND_ASYNC_G(exit_exception)
 #define ZEND_ASYNC_CURRENT_COROUTINE ZEND_ASYNC_G(coroutine)
@@ -2318,6 +2354,9 @@ END_EXTERN_C()
 			} else { \
 				ZEND_ASSERT("The event count is already max."); \
 			} \
+			if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_BACKGROUND(ev))) { \
+				ZEND_ASYNC_G(background_event_count)++; \
+			} \
 		} \
 	} while (0)
 
@@ -2329,6 +2368,18 @@ END_EXTERN_C()
 			} else { \
 				ZEND_ASSERT("The event count is already zero."); \
 			} \
+			if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_BACKGROUND(ev))) { \
+				ZEND_ASYNC_G(background_event_count)--; \
+			} \
+		} \
+	} while (0)
+
+/* For an event that was started */
+#define ZEND_ASYNC_EVENT_LEAVE_BACKGROUND(ev) \
+	do { \
+		if (ZEND_ASYNC_EVENT_IS_BACKGROUND(ev)) { \
+			(ev)->flags &= ~ZEND_ASYNC_EVENT_F_BACKGROUND; \
+			ZEND_ASYNC_G(background_event_count)--; \
 		} \
 	} while (0)
 
@@ -2797,6 +2848,22 @@ ZEND_API bool zend_async_call_main_coroutine_start_handlers(zend_coroutine_t *ma
 /* Whether EG(exception) is the cancellation of the main coroutine: an exit() or an uncaught exception elsewhere has ended
  * the script. That the main coroutine ends by it is no failure, and nobody is told. */
 ZEND_API bool zend_async_is_main_cancelled(void);
+
+/* Whether a fatal error raised now ends only the current coroutine: see ZEND_ASYNC_SCOPE_F_FAILS_ALONE. Not one of the
+ * scheduler or the event loop, which run on the stack of any coroutine, nor one of a coroutine that the end of the
+ * script unwinds. */
+ZEND_API bool zend_async_is_fatal_local(void);
+
+/* The time limit is one timer of the thread. In a coroutine that fails alone it is set for the request alone, and ends
+ * with the scope of that request. */
+ZEND_API void zend_async_time_limit_set(void);
+/* The timer has fired. False if the limit is that of a request which does not run now: a coroutine of it gets the
+ * error when it goes on, see zend_async_time_limit_resume(). */
+ZEND_API bool zend_async_time_limit_is_mine(void);
+/* The current coroutine goes on, and is_time_limit_passed is set. */
+ZEND_API void zend_async_time_limit_resume(void);
+/* The scope is over. */
+ZEND_API void zend_async_time_limit_forget(const zend_async_scope_t *scope);
 
 /* Future API Functions */
 #define ZEND_ASYNC_NEW_FUTURE(thread_safe) zend_async_new_future_fn(thread_safe, 0)

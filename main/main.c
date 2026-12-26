@@ -510,6 +510,7 @@ static PHP_INI_MH(OnUpdateTimeout)
 		 * the timeout, so it's not needed to do so at script end.
 		 */
 		zend_set_timeout(EG(timeout_seconds), 0);
+		zend_async_time_limit_set();
 	}
 	return SUCCESS;
 }
@@ -1510,8 +1511,13 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 		case E_RECOVERABLE_ERROR:
 		case E_PARSE:
 		case E_COMPILE_ERROR:
-		case E_USER_ERROR:
-			EG(exit_status) = zend_mm_max_allocs_hit() ? ZEND_MM_MAX_ALLOCS_EXIT_STATUS : 255;
+		case E_USER_ERROR: {
+			/* The script has not failed then, and the objects belong to the others, which go on. */
+			const bool is_local = zend_async_is_fatal_local();
+
+			if (EXPECTED(!is_local)) {
+				EG(exit_status) = zend_mm_max_allocs_hit() ? ZEND_MM_MAX_ALLOCS_EXIT_STATUS : 255;
+			}
 			if (module_initialized) {
 				if (!PG(display_errors) &&
 				    !SG(headers_sent) &&
@@ -1530,9 +1536,15 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 					/* A delayed memory-limit error unwinds only the coroutine that passed the limit. If
 					 * nobody takes the error after that, the request ends and marks the objects then;
 					 * until then they may belong to other coroutines, which go on. */
-					if (EG(delayed_oom).state != ZEND_OOM_STATE_HANDLING
-					 || EG(exception) == NULL || ZEND_ASYNC_CURRENT_COROUTINE == NULL) {
+					if (!is_local && (EG(delayed_oom).state != ZEND_OOM_STATE_HANDLING
+					 || EG(exception) == NULL || ZEND_ASYNC_CURRENT_COROUTINE == NULL)) {
 						zend_objects_store_mark_destructed(&EG(objects_store));
+					}
+					/* trigger_error() returns, so the error can unwind the coroutine as the time limit does. */
+					if (type == E_USER_ERROR && is_local && EG(exception) == NULL && !ZEND_HAS_OOM()) {
+						EG(delayed_oom).state = ZEND_OOM_STATE_HANDLED;
+						zend_throw_unwind_exit();
+						break;
 					}
 					if (CG(in_compilation) && (type == E_COMPILE_ERROR || type == E_PARSE)) {
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
@@ -1547,6 +1559,7 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 				}
 			}
 			break;
+		}
 	}
 }
 /* }}} */
@@ -2041,6 +2054,11 @@ void php_request_shutdown(void *dummy)
 
 		php_run_remaining_coroutines();
 	} while (is_interrupted);
+
+	/* No PHP code runs any more. What a survived bailout has left behind is no leak, and not all of it can be cleaned up. */
+	if (UNEXPECTED(EG(flags) & EG_FLAGS_BAILOUT_SURVIVED)) {
+		CG(unclean_shutdown) = true;
+	}
 
 	// Detach async IO from all streams (they become sync-only).
 	// The reactor stays alive until zend_deactivate() for object destructors.

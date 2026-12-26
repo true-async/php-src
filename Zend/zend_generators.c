@@ -131,6 +131,12 @@ static void zend_generator_cleanup_unfinished_execution(
 }
 /* }}} */
 
+/* A fatal error has come while the generator ran, and the script goes on without it. */
+static zend_always_inline bool zend_generator_is_abandoned(const zend_generator *generator)
+{
+	return UNEXPECTED(EG(flags) & EG_FLAGS_BAILOUT_SURVIVED) && (generator->flags & ZEND_GENERATOR_CURRENTLY_RUNNING);
+}
+
 ZEND_API void zend_generator_close(zend_generator *generator, bool finished_execution) /* {{{ */
 {
 	if (EXPECTED(generator->execute_data)) {
@@ -154,7 +160,7 @@ ZEND_API void zend_generator_close(zend_generator *generator, bool finished_exec
 
 		/* A fatal error / die occurred during the generator execution.
 		 * Trying to clean up the stack may not be safe in this case. */
-		if (UNEXPECTED(CG(unclean_shutdown))) {
+		if (UNEXPECTED(CG(unclean_shutdown)) || (!finished_execution && zend_generator_is_abandoned(generator))) {
 			generator->execute_data = NULL;
 			return;
 		}
@@ -279,7 +285,7 @@ static void zend_generator_dtor_storage(zend_object *object) /* {{{ */
 	}
 
 	if (EXPECTED(!ex) || EXPECTED(!(ex->func->op_array.fn_flags & ZEND_ACC_HAS_FINALLY_BLOCK))
-			|| CG(unclean_shutdown)) {
+			|| CG(unclean_shutdown) || zend_generator_is_abandoned(generator)) {
 		zend_generator_close(generator, false);
 		return;
 	}
