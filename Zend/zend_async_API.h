@@ -1820,7 +1820,7 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_SUSPENDED(coroutine) \
 	((coroutine)->waker != NULL && ZEND_ASYNC_WAKER_WAITING((coroutine)->waker))
 
-/* Coroutine flags (bits 13-21, bits 0-12 reserved for event flags) */
+/* Coroutine flags (bits 13-22, bits 0-12 reserved for event flags) */
 #define ZEND_COROUTINE_F_STARTED (1u << 13) /* coroutine is started */
 #define ZEND_COROUTINE_F_CANCELLED (1u << 14) /* coroutine is cancelled */
 #define ZEND_COROUTINE_F_ZOMBIE (1u << 15) /* coroutine is a zombie */
@@ -1831,6 +1831,8 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_F_IN_HANDLER \
 	(1u << 20) /* coroutine is finished, and an exception handler of its scope runs in it */
 #define ZEND_COROUTINE_F_FAILS_ALONE (1u << 21) /* see ZEND_ASYNC_SCOPE_F_FAILS_ALONE */
+#define ZEND_COROUTINE_F_CUT_OFF \
+	(1u << 22) /* a fatal error has cut off calls of the coroutine: what they hold is never released */
 
 #define ZEND_COROUTINE_IS_ZOMBIE(coroutine) \
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_ZOMBIE) != 0)
@@ -1880,6 +1882,10 @@ struct _zend_coroutine_s {
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_FAILS_ALONE) != 0)
 #define ZEND_COROUTINE_SET_FAILS_ALONE(coroutine) \
 	((coroutine)->event.flags |= ZEND_COROUTINE_F_FAILS_ALONE)
+#define ZEND_COROUTINE_IS_CUT_OFF(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_CUT_OFF) != 0)
+#define ZEND_COROUTINE_SET_CUT_OFF(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_CUT_OFF)
 #define ZEND_COROUTINE_IS_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(coroutine)->event)
 #define ZEND_COROUTINE_SET_BAILOUT(coroutine) \

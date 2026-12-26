@@ -1323,6 +1323,10 @@ ZEND_API void zend_bailout_survived(zend_execute_data *frame)
 {
 	zend_bailout_take_back(frame);
 
+	if (ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
+		ZEND_COROUTINE_SET_CUT_OFF(ZEND_ASYNC_CURRENT_COROUTINE);
+	}
+
 	/* What the calls that did not return would have set back. The @ operator lowers error_reporting; without a value the
 	 * directive means E_ALL. */
 	const zend_string *error_reporting = zend_ini_str_ex(ZEND_STRL("error_reporting"), false, NULL);

@@ -858,6 +858,12 @@ static void pdo_pool_binding_on_coroutine_finish(
 
 	pdo_pool_binding_release_query_stmt(binding);
 
+	/* After a fatal error the statements of the calls that it has cut off are never freed, and the
+	 * conn may be in the middle of their results. Without this the pool would lose it for good. */
+	if (binding->conn != NULL && ZEND_COROUTINE_IS_CUT_OFF((zend_coroutine_t *) event)) {
+		pdo_pool_close_statements(binding->conn);
+	}
+
 	/* Either way the conn must stop pointing here: the framework efrees this
 	 * binding via dispose() as soon as this callback returns. */
 	if (binding->conn != NULL) {

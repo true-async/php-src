@@ -85,6 +85,10 @@ void pdo_pool_maybe_release(pdo_dbh_t *dbh);
  * through the conn itself, so it is safe when stmt->dbh is already freed. */
 void pdo_pool_release_stmt_conn(pdo_dbh_t *conn);
 
+/* Closes the statements that hold a pooled conn, and marks the conn as broken: the
+ * calls that hold them were cut off, and nobody frees them. */
+void pdo_pool_close_statements(pdo_dbh_t *conn);
+
 PDO_API pdo_stmt_t *pdo_dbh_get_last_failed_query_stmt(pdo_dbh_t *dbh);
 PDO_API void pdo_dbh_set_last_failed_query_stmt(pdo_dbh_t *dbh, pdo_stmt_t *stmt, zend_object *obj);
 PDO_API void pdo_dbh_release_last_failed_query_stmt(pdo_dbh_t *dbh);
