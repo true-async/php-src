@@ -1550,8 +1550,11 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
 						 * If code is compiled during shutdown, we need to make sure the compiler is reset to a clean state,
 						 * otherwise this will lead to incorrect compilation during shutdown.
-						 * We don't do a full re-initialization via init_compiler() because that will also reset streams and resources. */
-						shutdown_compiler();
+						 * We don't do a full re-initialization via init_compiler() because that will also reset streams and resources.
+						 * shutdown_compiler() destroys what the classes need that other coroutines are linking. */
+						if (EXPECTED(!is_local)) {
+							shutdown_compiler();
+						}
 						zend_init_compiler_data_structures();
 					}
 					zend_bailout();
