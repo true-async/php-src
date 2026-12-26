@@ -132,6 +132,7 @@ static zend_always_inline void ZEND_OBSERVER_FCALL_END(zend_execute_data *execut
 }
 
 ZEND_API void zend_observer_fcall_end_all(void);
+ZEND_API void zend_observer_fcall_end_cut(zend_execute_data *execute_data);
 
 typedef void (*zend_observer_function_declared_cb)(zend_op_array *op_array, zend_string *name);
 

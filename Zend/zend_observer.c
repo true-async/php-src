@@ -315,6 +315,29 @@ ZEND_API void ZEND_FASTCALL zend_observer_fcall_end_prechecked(zend_execute_data
 	EG(current_observed_frame) = *prev_observed_frame(execute_data);
 }
 
+static bool zend_observer_is_frame_of(const zend_execute_data *frame, const zend_execute_data *execute_data)
+{
+	while (execute_data != NULL && execute_data != frame) {
+		execute_data = execute_data->prev_execute_data;
+	}
+
+	return execute_data != NULL;
+}
+
+/* A bailout has cut the calls above `execute_data`, which goes on: they have ended. */
+ZEND_API void zend_observer_fcall_end_cut(zend_execute_data *execute_data)
+{
+	zend_execute_data *const original_execute_data = EG(current_execute_data);
+	zend_execute_data *frame;
+
+	while ((frame = EG(current_observed_frame)) != NULL && !zend_observer_is_frame_of(frame, execute_data)) {
+		EG(current_execute_data) = frame;
+		zend_observer_fcall_end_prechecked(frame, NULL);
+	}
+
+	EG(current_execute_data) = original_execute_data;
+}
+
 ZEND_API void zend_observer_fcall_end_all(void)
 {
 	zend_execute_data *execute_data = EG(current_observed_frame), *original_execute_data = EG(current_execute_data);
