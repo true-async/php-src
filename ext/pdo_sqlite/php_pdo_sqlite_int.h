@@ -21,6 +21,8 @@
 ZEND_BEGIN_MODULE_GLOBALS(pdo_sqlite)
 	/* A fatal error in a callback, kept until SQLite has returned: see pdo_sqlite_rethrow_bailout() */
 	bool bailout;
+	/* A collation failed, so what the statement has compared is in no order: see pdo_sqlite_undo_unordered() */
+	bool unordered;
 ZEND_END_MODULE_GLOBALS(pdo_sqlite)
 
 #if defined(ZTS) && defined(COMPILE_DL_PDO_SQLITE)
@@ -137,10 +139,14 @@ extern void pdo_sqlite_pool_registry_free(pdo_sqlite_pool_registry *reg);
 extern bool pdo_sqlite_pool_before_acquire(pdo_dbh_t *slot_dbh);
 
 /* To be called after every SQLite function that may call a callback. A bailout may not jump over
- * the frames of SQLite: the mutex of the connection would stay locked, and the statement half way.
- * An open transaction of H, which may be NULL, is rolled back: a collation that failed has given no
- * order. */
-extern void pdo_sqlite_rethrow_bailout(pdo_sqlite_db_handle *H);
+ * the frames of SQLite: the mutex of the connection would stay locked, and the statement half way. */
+extern void pdo_sqlite_rethrow_bailout(void);
+
+/* To be called after sqlite3_step(). When a collation has failed in a statement that writes, what it
+ * has written is undone, with the open transaction if there is one, as SQLite does for an interrupted
+ * statement: an index would be corrupt. Returns whether it was; the exception of the collation is
+ * pending then, or its bailout. */
+extern bool pdo_sqlite_undo_unordered(pdo_sqlite_db_handle *H, sqlite3_stmt *stmt);
 
 extern const struct pdo_stmt_methods sqlite_stmt_methods;
 
@@ -154,6 +160,10 @@ enum {
 };
 
 typedef int pdo_sqlite_create_collation_callback(void*, int, const void*, int, const void*);
+
+/* Calls a collation callback for SQLite, which no bailout may leave. */
+int pdo_sqlite_compare(pdo_sqlite_create_collation_callback *callback, void *context, int string1_len, const void *string1,
+	int string2_len, const void *string2);
 
 void pdo_sqlite_create_function_internal(INTERNAL_FUNCTION_PARAMETERS);
 void pdo_sqlite_create_aggregate_internal(INTERNAL_FUNCTION_PARAMETERS);

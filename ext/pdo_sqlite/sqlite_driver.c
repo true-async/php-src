@@ -246,7 +246,7 @@ static bool sqlite_handle_preparer(pdo_dbh_t *dbh, zend_string *sql, pdo_stmt_t 
 	}
 
 	i = sqlite3_prepare_v2(H->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &S->stmt, &tail);
-	pdo_sqlite_rethrow_bailout(H);
+	pdo_sqlite_rethrow_bailout();
 
 	if (i == SQLITE_OK) {
 		/* Stash the cache key for stmt_dtor's insertion attempt. */
@@ -265,15 +265,36 @@ static zend_long sqlite_handle_doer(pdo_dbh_t *dbh, const zend_string *sql)
 {
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
-	const int rc = sqlite3_exec(H->db, ZSTR_VAL(sql), NULL, NULL, NULL);
-	pdo_sqlite_rethrow_bailout(H);
+	const char *tail = ZSTR_VAL(sql);
 
-	if (rc != SQLITE_OK) {
-		pdo_sqlite_error(dbh);
-		return -1;
-	} else {
-		return sqlite3_changes(H->db);
+	/* As sqlite3_exec(), which would not tell in which of the statements a collation has failed */
+	while (*tail != '\0') {
+		sqlite3_stmt *sqlite_stmt = NULL;
+		int rc = sqlite3_prepare_v2(H->db, tail, -1, &sqlite_stmt, &tail);
+		pdo_sqlite_rethrow_bailout();
+
+		/* None for a comment or white space */
+		if (sqlite_stmt != NULL) {
+			do {
+				rc = sqlite3_step(sqlite_stmt);
+			} while (rc == SQLITE_ROW && !PDO_SQLITE_G(bailout) && !PDO_SQLITE_G(unordered));
+
+			const bool is_undone = pdo_sqlite_undo_unordered(H, sqlite_stmt);
+			rc = sqlite3_finalize(sqlite_stmt);
+			pdo_sqlite_rethrow_bailout();
+
+			if (UNEXPECTED(is_undone)) {
+				return -1;
+			}
+		}
+
+		if (rc != SQLITE_OK) {
+			pdo_sqlite_error(dbh);
+			return -1;
+		}
 	}
+
+	return sqlite3_changes(H->db);
 }
 
 static zend_string *pdo_sqlite_last_insert_id(pdo_dbh_t *dbh, const zend_string *name)
@@ -329,7 +350,7 @@ static bool sqlite_handle_begin(pdo_dbh_t *dbh)
 	}
 
 	const int rc = sqlite3_exec(H->db, begin_statement, NULL, NULL, NULL);
-	pdo_sqlite_rethrow_bailout(H);
+	pdo_sqlite_rethrow_bailout();
 
 	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
@@ -343,7 +364,7 @@ static bool sqlite_handle_commit(pdo_dbh_t *dbh)
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
 	const int rc = sqlite3_exec(H->db, "COMMIT", NULL, NULL, NULL);
-	pdo_sqlite_rethrow_bailout(H);
+	pdo_sqlite_rethrow_bailout();
 
 	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
@@ -357,7 +378,7 @@ static bool sqlite_handle_rollback(pdo_dbh_t *dbh)
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
 	const int rc = sqlite3_exec(H->db, "ROLLBACK", NULL, NULL, NULL);
-	pdo_sqlite_rethrow_bailout(H);
+	pdo_sqlite_rethrow_bailout();
 
 	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
@@ -625,22 +646,30 @@ static int php_sqlite3_collation_call(void *context, int string1_len, const void
 	return ret;
 }
 
-static int php_sqlite3_collation_callback(void *context, int string1_len, const void *string1, int string2_len, const void *string2)
+int pdo_sqlite_compare(pdo_sqlite_create_collation_callback *callback, void *context, int string1_len, const void *string1,
+	int string2_len, const void *string2)
 {
 	int ret = 0;
 
-	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
-		return ret;
+	if (EXPECTED(!PDO_SQLITE_G(bailout))) {
+		zend_try {
+			ret = callback(context, string1_len, string1, string2_len, string2);
+		} zend_catch {
+			PDO_SQLITE_G(bailout) = true;
+			ret = 0;
+		} zend_end_try();
 	}
 
-	zend_try {
-		ret = php_sqlite3_collation_call(context, string1_len, string1, string2_len, string2);
-	} zend_catch {
-		PDO_SQLITE_G(bailout) = true;
-		ret = 0;
-	} zend_end_try();
+	if (UNEXPECTED(PDO_SQLITE_G(bailout) || EG(exception))) {
+		PDO_SQLITE_G(unordered) = true;
+	}
 
 	return ret;
+}
+
+static int php_sqlite3_collation_callback(void *context, int string1_len, const void *string1, int string2_len, const void *string2)
+{
+	return pdo_sqlite_compare(php_sqlite3_collation_call, context, string1_len, string1, string2_len, string2);
 }
 
 static void php_sqlite3_func_callback(sqlite3_context *context, int argc, sqlite3_value **argv)
@@ -1261,27 +1290,38 @@ static int authorizer(void *autharg, int access_type, const char *arg1, const ch
 	return ret;
 }
 
-/* Turns the commit into a rollback: a collation that failed has given no order, and an index built
- * with it would be corrupt. */
+/* Turns the commit into a rollback */
 static int pdo_sqlite_commit_hook(void *arg)
 {
-	return PDO_SQLITE_G(bailout);
+	return PDO_SQLITE_G(bailout) || PDO_SQLITE_G(unordered);
 }
 
-void pdo_sqlite_rethrow_bailout(pdo_sqlite_db_handle *H)
+void pdo_sqlite_rethrow_bailout(void)
 {
-	if (EXPECTED(!PDO_SQLITE_G(bailout))) {
-		return;
+	PDO_SQLITE_G(unordered) = false;
+
+	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
+		PDO_SQLITE_G(bailout) = false;
+		zend_bailout();
+	}
+}
+
+bool pdo_sqlite_undo_unordered(pdo_sqlite_db_handle *H, sqlite3_stmt *stmt)
+{
+	if (EXPECTED(!PDO_SQLITE_G(unordered)) || sqlite3_stmt_readonly(stmt)) {
+		return false;
 	}
 
-	if (H != NULL && !sqlite3_get_autocommit(H->db)) {
+	/* Ends the statement, and the commit hook its transaction */
+	sqlite3_reset(stmt);
+
+	if (!sqlite3_get_autocommit(H->db)) {
 		sqlite3_set_authorizer(H->db, NULL, NULL);
 		sqlite3_exec(H->db, "ROLLBACK", NULL, NULL, NULL);
 		sqlite3_set_authorizer(H->db, authorizer, H);
 	}
 
-	PDO_SQLITE_G(bailout) = false;
-	zend_bailout();
+	return true;
 }
 
 static int pdo_sqlite_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{ */

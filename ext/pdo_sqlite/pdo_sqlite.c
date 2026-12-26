@@ -420,20 +420,7 @@ static int php_sqlite_collation_call(void *context, int string1_len, const void 
 static int php_sqlite_collation_callback(void *context, int string1_len, const void *string1,
 	int string2_len, const void *string2)
 {
-	int ret = 0;
-
-	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
-		return ret;
-	}
-
-	zend_try {
-		ret = php_sqlite_collation_call(context, string1_len, string1, string2_len, string2);
-	} zend_catch {
-		PDO_SQLITE_G(bailout) = true;
-		ret = 0;
-	} zend_end_try();
-
-	return ret;
+	return pdo_sqlite_compare(php_sqlite_collation_call, context, string1_len, string1, string2_len, string2);
 }
 
 PHP_METHOD(Pdo_Sqlite, createAggregate)
