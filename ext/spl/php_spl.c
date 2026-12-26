@@ -252,7 +252,6 @@ PHP_FUNCTION(spl_classes)
 static bool spl_autoload(zend_string *lc_name, const char *ext, size_t ext_len) /* {{{ */
 {
 	zend_string *class_file;
-	zval dummy;
 	zend_file_handle file_handle;
 	zval result;
 
@@ -277,10 +276,10 @@ static bool spl_autoload(zend_string *lc_name, const char *ext, size_t ext_len) 
 			file_handle.opened_path = zend_string_copy(class_file);
 		}
 		opened_path = zend_string_copy(file_handle.opened_path);
-		ZVAL_NULL(&dummy);
 		zend_op_array *new_op_array = NULL;
-		if (zend_hash_add(&EG(included_files), opened_path, &dummy)) {
-			new_op_array = zend_compile_file(&file_handle, ZEND_REQUIRE);
+		zval *state = zend_hash_add_empty_element(&EG(included_files), opened_path);
+		if (state) {
+			new_op_array = zend_compile_once_file(state, &file_handle, ZEND_REQUIRE);
 		}
 		zend_string_release_ex(opened_path, false);
 		if (new_op_array) {
