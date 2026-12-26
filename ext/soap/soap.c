@@ -93,6 +93,7 @@ static void soap_error_handler(int error_num, zend_string *error_filename, uint3
 	bool _old_in_compilation = CG(in_compilation); \
 	zend_execute_data *_old_current_execute_data = EG(current_execute_data); \
 	zval *_old_stack_top = EG(vm_stack_top); \
+	bool _old_unclean_shutdown = CG(unclean_shutdown); \
 	bool _bailout = false;\
 	SOAP_GLOBAL(use_soap_error_handler) = 1;\
 	SOAP_GLOBAL(error_code) = "Client";\
@@ -106,6 +107,8 @@ static void soap_error_handler(int error_num, zend_string *error_filename, uint3
 		if (EG(exception) == NULL || \
 		    !instanceof_function(EG(exception)->ce, soap_fault_class_entry)) {\
 			_bailout = true;\
+		} else if (!_old_unclean_shutdown) {\
+			zend_bailout_take_back(_old_current_execute_data);\
 		}\
 		if (_old_stack_top != EG(vm_stack_top)) { \
 			while (EG(vm_stack)->prev != NULL && \
