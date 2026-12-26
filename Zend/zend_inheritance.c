@@ -3544,6 +3544,16 @@ static zend_class_entry *zend_lazy_class_load(const zend_class_entry *pce)
 		} while (0)
 #endif
 
+/* What a fatal error has left of a class may lack anything, and linking it again crashes. */
+static void zend_check_linking_not_begun(const zend_class_entry *ce) /* {{{ */
+{
+	if (UNEXPECTED(ce->ce_flags2 & ZEND_ACC2_LINKING_BEGUN)) {
+		zend_error_noreturn(E_ERROR, "Cannot declare %s %pS, an earlier declaration of it has not ended",
+			zend_get_object_type(ce), ce->name);
+	}
+}
+/* }}} */
+
 ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
 {
 	/* Load parent/interface dependencies first, so we can still gracefully abort linking
@@ -3577,6 +3587,7 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 		}
 		is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
 	}
+	zend_check_linking_not_begun(ce);
 
 	if (ce->parent_name) {
 		parent = zend_fetch_class_by_name(
@@ -3689,6 +3700,7 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 			zv = zend_hash_find_known_hash(CG(class_table), key);
 			Z_CE_P(zv) = ce;
 		}
+		ce->ce_flags2 |= ZEND_ACC2_LINKING_BEGUN;
 
 		if (CG(unlinked_uses)) {
 			zend_hash_index_del(CG(unlinked_uses), (zend_ulong)(uintptr_t) ce);
@@ -4007,6 +4019,8 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 		return ce;
 	}
 
+	zend_check_linking_not_begun(ce);
+
 	uint32_t is_cacheable = ce->ce_flags & ZEND_ACC_IMMUTABLE;
 	UPDATE_IS_CACHEABLE(parent_ce);
 	if (is_cacheable) {
@@ -4042,6 +4056,7 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 		if (UNEXPECTED(!register_early_bound_ce(delayed_early_binding, lcname, ce))) {
 			return NULL;
 		}
+		ce->ce_flags2 |= ZEND_ACC2_LINKING_BEGUN;
 
 		orig_linking_class = CG(current_linking_class);
 		CG(current_linking_class) = is_cacheable ? ce : NULL;
