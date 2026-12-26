@@ -1539,6 +1539,12 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 					 || EG(exception) == NULL || ZEND_ASYNC_CURRENT_COROUTINE == NULL)) {
 						zend_objects_store_mark_destructed(&EG(objects_store));
 					}
+					/* trigger_error() returns, so the error can unwind the coroutine as the time limit does. */
+					if (type == E_USER_ERROR && is_local && EG(exception) == NULL && !ZEND_HAS_OOM()) {
+						EG(delayed_oom).state = ZEND_OOM_STATE_HANDLED;
+						zend_throw_unwind_exit();
+						break;
+					}
 					if (CG(in_compilation) && (type == E_COMPILE_ERROR || type == E_PARSE)) {
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
 						 * If code is compiled during shutdown, we need to make sure the compiler is reset to a clean state,
