@@ -27,6 +27,10 @@
 #include "zend_exceptions.h"
 #include "pdo_sqlite_arginfo.h"
 
+ZEND_DECLARE_MODULE_GLOBALS(pdo_sqlite)
+
+static PHP_GINIT_FUNCTION(pdo_sqlite);
+
 static zend_class_entry *pdosqlite_ce;
 
 /* {{{ pdo_sqlite_deps */
@@ -48,11 +52,18 @@ zend_module_entry pdo_sqlite_module_entry = {
 	NULL,
 	PHP_MINFO(pdo_sqlite),
 	PHP_PDO_SQLITE_VERSION,
-	STANDARD_MODULE_PROPERTIES
+	PHP_MODULE_GLOBALS(pdo_sqlite),
+	PHP_GINIT(pdo_sqlite),
+	NULL,
+	NULL,
+	STANDARD_MODULE_PROPERTIES_EX
 };
 /* }}} */
 
 #if defined(COMPILE_DL_PDO_SQLITE) || defined(COMPILE_DL_PDO_SQLITE_EXTERNAL)
+#ifdef ZTS
+ZEND_TSRMLS_CACHE_DEFINE()
+#endif
 ZEND_GET_MODULE(pdo_sqlite)
 #endif
 
@@ -374,7 +385,7 @@ free_fcc:
 	RETURN_THROWS();
 }
 
-static int php_sqlite_collation_callback(void *context, int string1_len, const void *string1,
+static int php_sqlite_collation_call(void *context, int string1_len, const void *string1,
 	int string2_len, const void *string2)
 {
 	int ret = 0;
@@ -406,6 +417,12 @@ static int php_sqlite_collation_callback(void *context, int string1_len, const v
 	return ret;
 }
 
+static int php_sqlite_collation_callback(void *context, int string1_len, const void *string1,
+	int string2_len, const void *string2)
+{
+	return pdo_sqlite_compare(php_sqlite_collation_call, context, string1_len, string1, string2_len, string2);
+}
+
 PHP_METHOD(Pdo_Sqlite, createAggregate)
 {
 	pdo_sqlite_create_aggregate_internal(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -418,6 +435,16 @@ PHP_METHOD(Pdo_Sqlite, createCollation)
 
 #define REGISTER_PDO_SQLITE_CLASS_CONST_LONG_DEPRECATED_ALIAS_85(base_name, value) \
 		REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_ALIAS_85(base_name, "SQLITE_", "Pdo\\Sqlite::", value)
+
+/* {{{ PHP_GINIT_FUNCTION */
+static PHP_GINIT_FUNCTION(pdo_sqlite)
+{
+#if defined(COMPILE_DL_PDO_SQLITE) && defined(ZTS)
+	ZEND_TSRMLS_CACHE_UPDATE();
+#endif
+	memset(pdo_sqlite_globals, 0, sizeof(*pdo_sqlite_globals));
+}
+/* }}} */
 
 /* {{{ PHP_MINIT_FUNCTION */
 PHP_MINIT_FUNCTION(pdo_sqlite)

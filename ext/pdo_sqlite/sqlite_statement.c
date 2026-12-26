@@ -47,8 +47,11 @@ static int pdo_sqlite_stmt_dtor(pdo_stmt_t *stmt)
 		/* If the conn has a cache, the stmt is clean (not in error state),
 		 * and we have a SQL key for it, try to put it back instead of
 		 * finalizing. Cache may evict an LRU peer — that one gets finalized
-		 * via its driver_data_dtor. */
-		if (S->H->stmt_cache != NULL && S->query != NULL && !S->do_not_cache) {
+		 * via its driver_data_dtor.
+		 * The key is checked first: only a pool slot has one, and it outlives its
+		 * statements. Any other H is freed with the PDO object, which the garbage
+		 * collector may free before the statement. */
+		if (S->query != NULL && !S->do_not_cache && S->H->stmt_cache != NULL) {
 			sqlite3_reset(S->stmt);
 			sqlite3_clear_bindings(S->stmt);
 
@@ -74,27 +77,28 @@ static int pdo_sqlite_stmt_dtor(pdo_stmt_t *stmt)
 		S->query = NULL;
 	}
 	efree(S);
+	/* An aggregate that was not at its end is finalized with its statement. The connection may be gone. */
+	pdo_sqlite_rethrow_bailout();
 	return 1;
 }
 
+/* SQLITE_OK, which sqlite3_step() does not return, when only the exception of a collation is to be passed on */
 static int pdo_sqlite_stmt_step(pdo_sqlite_stmt *S)
 {
-	int return_code;
-	bool bailout = false;
-
 	S->stepping = 1;
-	zend_try {
-		return_code = sqlite3_step(S->stmt);
-	} zend_catch {
-		bailout = true;
-	} zend_end_try();
+	const int return_code = sqlite3_step(S->stmt);
 	S->stepping = 0;
 
-	if (bailout) {
-		zend_bailout();
+	const bool is_undone = pdo_sqlite_undo_unordered(S->H, S->stmt);
+
+	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
+		S->do_not_cache = 1;
+		sqlite3_reset(S->stmt);
 	}
 
-	return return_code;
+	pdo_sqlite_rethrow_bailout();
+
+	return is_undone ? SQLITE_OK : return_code;
 }
 
 static int pdo_sqlite_stmt_execute(pdo_stmt_t *stmt)
@@ -108,6 +112,7 @@ static int pdo_sqlite_stmt_execute(pdo_stmt_t *stmt)
 
 	if (stmt->executed && !S->done) {
 		sqlite3_reset(S->stmt);
+		pdo_sqlite_rethrow_bailout();
 	}
 
 	S->done = 0;
@@ -123,6 +128,9 @@ static int pdo_sqlite_stmt_execute(pdo_stmt_t *stmt)
 			sqlite3_reset(S->stmt);
 			S->done = 1;
 			return 1;
+
+		case SQLITE_OK:
+			return 0;
 
 		case SQLITE_ERROR:
 		case SQLITE_MISUSE:
@@ -151,6 +159,7 @@ static int pdo_sqlite_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_d
 
 			if (stmt->executed && !S->done) {
 				sqlite3_reset(S->stmt);
+				pdo_sqlite_rethrow_bailout();
 				S->done = 1;
 			}
 
@@ -296,6 +305,9 @@ static int pdo_sqlite_stmt_fetch(pdo_stmt_t *stmt,
 		case SQLITE_DONE:
 			S->done = 1;
 			sqlite3_reset(S->stmt);
+			return 0;
+
+		case SQLITE_OK:
 			return 0;
 
 		case SQLITE_ERROR:
@@ -453,6 +465,7 @@ static int pdo_sqlite_stmt_cursor_closer(pdo_stmt_t *stmt)
 	}
 
 	sqlite3_reset(S->stmt);
+	pdo_sqlite_rethrow_bailout();
 	return 1;
 }
 
@@ -518,7 +531,10 @@ static int pdo_sqlite_stmt_set_attribute(pdo_stmt_t *stmt, zend_long attr, zval 
 				}
 
 				pdo_sqlite_stmt *S = (pdo_sqlite_stmt*)stmt->driver_data;
-				if (sqlite3_stmt_explain(S->stmt, (int)Z_LVAL_P(zval)) != SQLITE_OK) {
+				const int rc = sqlite3_stmt_explain(S->stmt, (int)Z_LVAL_P(zval));
+				pdo_sqlite_rethrow_bailout();
+
+				if (rc != SQLITE_OK) {
 					return 0;
 				}
 
