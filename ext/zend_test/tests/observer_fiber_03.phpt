@@ -48,35 +48,33 @@ $fiber->resume();
 <!-- init {closure:%s:%d}() -->
 <!-- init Fiber::suspend() -->
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
 <!-- init Fiber::resume() -->
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
 <!-- init var_dump() -->
 int(1)
 <!-- switching from fiber %s to %s -->
 <init '%s'>
 <!-- init {closure:%s:%d}() -->
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
 int(2)
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
 int(3)
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
 <!-- switching from fiber %s to %s -->
-<suspend '%s'>
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
 int(4)
 <!-- switching from fiber %s to %s -->
-<resume '%s'>
 int(5)
+<!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<init '%s'>
+<!-- switching from fiber %s to %s -->
+<!-- switching from fiber %s to %s -->
+<returned '%s'>
+<!-- switching from fiber %s to %s -->
 <!-- switching from fiber %s to %s -->
 <returned '%s'>
 <!-- switching from fiber %s to %s -->
