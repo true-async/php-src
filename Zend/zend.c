@@ -46,6 +46,7 @@
 #include "Optimizer/zend_optimizer.h"
 #include "php.h"
 #include "php_globals.h"
+#include "ext/standard/basic_functions.h"
 #include "zend_async_API.h"
 
 // FIXME: Breaks the declaration of the function below
@@ -1310,6 +1311,47 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 }
 /* }}} */
 
+ZEND_API void zend_bailout_take_back(zend_execute_data *frame)
+{
+	EG(flags) |= EG_FLAGS_BAILOUT_SURVIVED;
+	EG(current_execute_data) = frame;
+	CG(unclean_shutdown) = false;
+	gc_protect(false);
+}
+
+ZEND_API void zend_bailout_survived(zend_execute_data *frame)
+{
+	zend_bailout_take_back(frame);
+
+	if (ZEND_ASYNC_CURRENT_COROUTINE != NULL) {
+		ZEND_COROUTINE_SET_CUT_OFF(ZEND_ASYNC_CURRENT_COROUTINE);
+	}
+
+	/* What the calls that did not return would have set back. The @ operator lowers error_reporting; without a value the
+	 * directive means E_ALL. */
+	const zend_string *error_reporting = zend_ini_str_ex(ZEND_STRL("error_reporting"), false, NULL);
+	EG(error_reporting) = error_reporting != NULL ? (int) ZEND_STRTOL(ZSTR_VAL(error_reporting), NULL, 10) : E_ALL;
+	EG(error_handling) = EH_NORMAL;
+	EG(exception_class) = NULL;
+	EG(fake_scope) = NULL;
+	CG(current_linking_class) = NULL;
+	php_basic_abandon_calls();
+
+	/* What other coroutines may wait for */
+	zend_once_files_abandon();
+
+	zend_try {
+		php_stream_abandon_operations();
+
+		/* An output callback: what is printed from now on would go into its buffer. */
+		if (php_output_get_status() & PHP_OUTPUT_LOCKED) {
+			php_output_deactivate();
+		}
+	} zend_catch {
+		zend_bailout_take_back(frame);
+	} zend_end_try();
+}
+
 ZEND_API size_t zend_get_page_size(void)
 {
 #ifdef _WIN32
@@ -2058,7 +2100,8 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 
 	if (call_user_function(CG(function_table), NULL, &orig_user_exception_handler, &retval2, 1, params) == SUCCESS) {
 		zval_ptr_dtor(&retval2);
-		if (EG(exception)) {
+		/* An exit() is left to the caller, see zend_throw_exception_internal(). */
+		if (EG(exception) && !zend_is_unwind_exit(EG(exception))) {
 			OBJ_RELEASE(EG(exception));
 			EG(exception) = NULL;
 		}
@@ -2100,9 +2143,14 @@ ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handl
 			// If we are inside a coroutine,
 			// we do not call the final error handler,
 			// as the exception will be handled higher up in the method ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN.
-			// No further file is executed, as after an exception that is reported here.
+			// No further file is executed, as after an exception that is reported here, nor if the script was told to end
+			// while the handler ran.
+			const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
 			if (EG(exception)) {
-				ret = ZEND_ASYNC_CURRENT_COROUTINE == NULL ? zend_exception_error(EG(exception), E_ERROR) : FAILURE;
+				ret = coroutine == NULL ? zend_exception_error(EG(exception), E_ERROR) : FAILURE;
+			} else if (coroutine != NULL && ZEND_COROUTINE_IS_CANCELLED(coroutine)) {
+				ret = FAILURE;
 			}
 		}
 		zend_destroy_static_vars(op_array);

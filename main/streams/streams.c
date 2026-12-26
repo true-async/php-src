@@ -1244,6 +1244,77 @@ static bool stream_buffer_lock_copy(php_stream *src, php_stream *dest, stream_co
 	return true;
 }
 
+static bool stream_is_held_by(const php_stream *stream, const zend_coroutine_t *coroutine)
+{
+	if (stream == NULL || stream->buffer_lock == NULL) {
+		return false;
+	}
+
+	const php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+
+	return block->sides[STREAM_SIDE_WRITE].owner == coroutine || block->sides[STREAM_SIDE_READ].owner == coroutine;
+}
+
+static php_stream *stream_find_held_by(const zend_coroutine_t *coroutine)
+{
+	zend_resource *res;
+
+	ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
+		if ((res->type == le_stream || res->type == le_pstream) && stream_is_held_by((php_stream *) res->ptr, coroutine)) {
+			return (php_stream *) res->ptr;
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	/* mysqlnd takes its streams out of regular_list. */
+	if (FG(persistent_buffer_locks) != NULL) {
+		php_stream *stream;
+
+		ZEND_HASH_FOREACH_PTR(FG(persistent_buffer_locks), stream) {
+			if (stream_is_held_by(stream, coroutine)) {
+				return stream;
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+
+	return NULL;
+}
+
+PHPAPI void php_stream_abandon_operations(void)
+{
+	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+	php_stream *stream;
+
+	if (coroutine == NULL) {
+		return;
+	}
+
+	/* The last operation on a stream closed meanwhile closes it, which may run PHP code. */
+	while (UNEXPECTED((stream = stream_find_held_by(coroutine)) != NULL)) {
+		php_stream_buffer_block_t *block = stream_buffer_block_of((php_stream_buffer_lock_t *) stream->buffer_lock);
+		uint32_t depth[2];
+
+		for (uint8_t rank = 0; rank < 2; rank++) {
+			depth[rank] = block->sides[rank].owner == coroutine ? block->sides[rank].depth : 0;
+		}
+
+		if (block->pins == depth[0] + depth[1]) {
+			stream->user_calls = 0;
+		}
+
+		for (uint8_t rank = 0; rank < 2; rank++) {
+			if (depth[rank] > 0 && stream_buffer_lock_closed(&block->sides[rank])) {
+				block->sides[rank].owner = NULL;
+			}
+		}
+
+		for (uint8_t rank = 0; rank < 2; rank++) {
+			for (; depth[rank] > 0; depth[rank]--) {
+				stream_buffer_unlock(&block->sides[rank]);
+			}
+		}
+	}
+}
+
 PHPAPI bool php_stream_buffer_lock_acquire(php_stream *stream, uint8_t side, php_stream_buffer_lock_t **held)
 {
 	return stream_buffer_lock(stream, (stream_buffer_side) side, held);

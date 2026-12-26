@@ -133,6 +133,8 @@ PHPAPI extern bool remove_user_shutdown_function(const char *function_name, size
 PHPAPI extern bool append_user_shutdown_function(php_shutdown_function_entry *shutdown_function_entry);
 
 PHPAPI void php_basic_early_rinit(void);
+/* The running calls of usort(), serialize() and unserialize() do not return: a fatal error has ended the coroutine. */
+PHPAPI void php_basic_abandon_calls(void);
 PHPAPI void php_call_shutdown_functions(void);
 PHPAPI void php_free_shutdown_functions(void);
 

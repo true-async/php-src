@@ -397,9 +397,7 @@ PHPAPI zend_result php_output_discard(void)
  * Discard all output handlers and buffers without regard whether a handler is removable */
 PHPAPI void php_output_discard_all(void)
 {
-	while (ASYNC_OG(active)) {
-		php_output_stack_pop(PHP_OUTPUT_POP_DISCARD|PHP_OUTPUT_POP_FORCE);
-	}
+	while (ASYNC_OG(active) && php_output_stack_pop(PHP_OUTPUT_POP_DISCARD|PHP_OUTPUT_POP_FORCE));
 }
 /* }}} */
 
@@ -826,6 +824,11 @@ static inline bool php_output_lock_error(int op)
 {
 	/* if there's no ob active, ob has been stopped */
 	if (op && ASYNC_OG(active) && ASYNC_OG(running)) {
+		/* After a memory-limit error, passed in this very call, no second fatal error is raised: the running
+		 * handler is still used when the call returns. */
+		if (UNEXPECTED(ZEND_HAS_OOM())) {
+			return true;
+		}
 		/* fatal error */
 		php_output_deactivate();
 		php_error_docref("ref.outcontrol", E_ERROR, "Cannot use output buffering in output buffering display handlers");
@@ -1324,6 +1327,9 @@ static int php_output_stack_pop(int flags)
 		if (!(flags & PHP_OUTPUT_POP_SILENT)) {
 			php_error_docref("ref.outcontrol", E_NOTICE, "Failed to %s buffer of %s (%d)", (flags&PHP_OUTPUT_POP_DISCARD)?"discard":"send", ZSTR_VAL(orphan->name), orphan->level);
 		}
+		return 0;
+	} else if (UNEXPECTED(ASYNC_OG(running) && ZEND_HAS_OOM())) {
+		/* see php_output_lock_error() */
 		return 0;
 	} else {
 		php_output_context_init(&context, PHP_OUTPUT_HANDLER_FINAL);

@@ -477,6 +477,8 @@ PHPAPI void php_stream_detach_async_io(void);
  * shutdown functions may still use. Does nothing without a bailout or while a
  * scheduler is running. */
 PHPAPI void php_stream_forget_bailed_out_operations(void);
+/* A fatal error has ended the current coroutine inside its operations on streams: lets the others have them. */
+PHPAPI void php_stream_abandon_operations(void);
 
 END_EXTERN_C()
 
