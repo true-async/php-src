@@ -23,6 +23,8 @@
 #include "zend_builtin_functions.h"
 #include "zend_interfaces.h"
 #include "zend_exceptions.h"
+#include "zend_async_API.h"
+#include "zend_call_marks.h"
 #include "zend_vm.h"
 #include "zend_dtrace.h"
 #include "zend_smart_str.h"
@@ -216,6 +218,12 @@ ZEND_API ZEND_COLD void zend_throw_exception_internal(zend_object *exception) /*
 	}
 	if (!EG(current_execute_data)) {
 		if (exception && (exception->ce == zend_ce_parse_error || exception->ce == zend_ce_compile_error)) {
+			return;
+		}
+		/* A shutdown function, a destructor or an output callback has ended by it. A user exception handler that has not
+		 * run to its end is a failure. */
+		if (UNEXPECTED(zend_async_is_main_cancelled() && !zend_is_in_user_exception_handler())) {
+			zend_clear_exception();
 			return;
 		}
 		if (EG(exception)) {

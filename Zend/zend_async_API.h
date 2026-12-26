@@ -21,9 +21,9 @@
 #include "zend_globals.h"
 #include "zend_stream.h"
 
-#define ZEND_ASYNC_API "TrueAsync ABI v0.30.0"
+#define ZEND_ASYNC_API "TrueAsync ABI v0.31.0"
 #define ZEND_ASYNC_API_VERSION_MAJOR 0
-#define ZEND_ASYNC_API_VERSION_MINOR 30
+#define ZEND_ASYNC_API_VERSION_MINOR 31
 #define ZEND_ASYNC_API_VERSION_PATCH 0
 
 #define ZEND_ASYNC_API_VERSION_NUMBER \
@@ -1525,7 +1525,8 @@ struct _zend_async_scope_s {
 	 * from a coroutine. Otherwise, it's an attempt by the user to stop the execution of the Scope.
 	 *
 	 * The method should return true if the exception was handled and the Scope can continue
-	 * execution.
+	 * execution. If a handler has thrown an exception of its own and nobody has taken that one,
+	 * it returns false and leaves it in EG(exception), with the first one among its previous ones.
 	 *
 	 * This method is the central point of responsibility where the behavior in case of an error is
 	 * determined.
@@ -1803,7 +1804,7 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_SUSPENDED(coroutine) \
 	((coroutine)->waker != NULL && ZEND_ASYNC_WAKER_WAITING((coroutine)->waker))
 
-/* Coroutine flags (bits 13-19, bits 0-12 reserved for event flags) */
+/* Coroutine flags (bits 13-20, bits 0-12 reserved for event flags) */
 #define ZEND_COROUTINE_F_STARTED (1u << 13) /* coroutine is started */
 #define ZEND_COROUTINE_F_CANCELLED (1u << 14) /* coroutine is cancelled */
 #define ZEND_COROUTINE_F_ZOMBIE (1u << 15) /* coroutine is a zombie */
@@ -1811,6 +1812,8 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_F_MAIN (1u << 17) /* coroutine is a main coroutine */
 #define ZEND_COROUTINE_F_FIBER (1u << 18) /* coroutine is a fiber. extended_data -> fiber structure */
 #define ZEND_COROUTINE_F_YIELD (1u << 19) /* coroutine is YIELD */
+#define ZEND_COROUTINE_F_IN_HANDLER \
+	(1u << 20) /* coroutine is finished, and an exception handler of its scope runs in it */
 
 #define ZEND_COROUTINE_IS_ZOMBIE(coroutine) \
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_ZOMBIE) != 0)
@@ -1850,6 +1853,12 @@ struct _zend_coroutine_s {
 	((coroutine)->event.flags |= ZEND_COROUTINE_F_YIELD)
 #define ZEND_COROUTINE_CLR_YIELD(coroutine) \
 	((coroutine)->event.flags &= ~ZEND_COROUTINE_F_YIELD)
+#define ZEND_COROUTINE_IS_IN_HANDLER(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_IN_HANDLER) != 0)
+#define ZEND_COROUTINE_SET_IN_HANDLER(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_IN_HANDLER)
+#define ZEND_COROUTINE_CLR_IN_HANDLER(coroutine) \
+	((coroutine)->event.flags &= ~ZEND_COROUTINE_F_IN_HANDLER)
 #define ZEND_COROUTINE_IS_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(coroutine)->event)
 #define ZEND_COROUTINE_SET_BAILOUT(coroutine) \
@@ -2784,6 +2793,10 @@ ZEND_API void zend_coroutine_switch_handlers_destroy(zend_coroutine_t *coroutine
 ZEND_API bool zend_async_add_main_coroutine_start_handler(zend_coroutine_switch_handler_fn handler);
 
 ZEND_API bool zend_async_call_main_coroutine_start_handlers(zend_coroutine_t *main_coroutine);
+
+/* Whether EG(exception) is the cancellation of the main coroutine: an exit() or an uncaught exception elsewhere has ended
+ * the script. That the main coroutine ends by it is no failure, and nobody is told. */
+ZEND_API bool zend_async_is_main_cancelled(void);
 
 /* Future API Functions */
 #define ZEND_ASYNC_NEW_FUTURE(thread_safe) zend_async_new_future_fn(thread_safe, 0)

@@ -383,7 +383,8 @@ static bool pcntl_can_suspend(void)
 
 	const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
 
-	return coroutine != NULL && !ZEND_COROUTINE_IS_BAILOUT(coroutine) && !ZEND_COROUTINE_IS_FINISHED(coroutine);
+	return coroutine != NULL && !ZEND_COROUTINE_IS_BAILOUT(coroutine)
+		&& (!ZEND_COROUTINE_IS_FINISHED(coroutine) || ZEND_COROUTINE_IS_IN_HANDLER(coroutine));
 }
 
 /* A descriptor that becomes readable when the process exits, whatever happens to SIGCHLD. Returns

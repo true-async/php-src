@@ -96,6 +96,8 @@ ZEND_API void zend_call_marks_park(void);
 ZEND_API void zend_call_marks_unpark(zend_call_mark *marks);
 /* Takes them off for good. */
 ZEND_API void zend_call_marks_abandon(void);
+/* Whether the handler of set_exception_handler() has called the running code. */
+ZEND_API bool zend_is_in_user_exception_handler(void);
 END_EXTERN_C()
 
 #endif /* ZEND_CALL_MARKS_H */
