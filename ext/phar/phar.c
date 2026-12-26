@@ -3258,23 +3258,17 @@ static zend_string *phar_resolve_path(zend_string *filename)
 	return ret;
 }
 
-static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type) /* {{{ */
+static void phar_prepare_file_handle(zend_file_handle *file_handle)
 {
-	zend_op_array *res;
-	zend_string *name = NULL;
-	bool failed;
 	phar_archive_data *phar;
 
-	if (!file_handle || !file_handle->filename) {
-		return phar_orig_compile_file(file_handle, type);
-	}
 	if (phar_has_marker_in_filename(file_handle->filename) && !strstr(ZSTR_VAL(file_handle->filename), "://")) {
 		if (SUCCESS == phar_open_from_filename(ZSTR_VAL(file_handle->filename), ZSTR_LEN(file_handle->filename), NULL, 0, &phar, NULL)) {
 			if (phar->is_zip || phar->is_tar) {
 				zend_file_handle f;
 
 				/* zip or tar-based phar */
-				name = zend_strpprintf(4096, "phar://%pS/%s", file_handle->filename, ".phar/stub.php");
+				zend_string *name = zend_strpprintf(4096, "phar://%pS/%s", file_handle->filename, ".phar/stub.php");
 				zend_stream_init_filename_ex(&f, name);
 				if (SUCCESS == zend_stream_open_function(&f)) {
 					zend_string_release(f.filename);
@@ -3296,6 +3290,7 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 					}
 					*file_handle = f;
 				}
+				zend_string_release(name);
 			} else if (phar->flags & PHAR_FILE_COMPRESSION_MASK) {
 				/* compressed phar */
 				file_handle->type = ZEND_HANDLE_STREAM;
@@ -3311,6 +3306,20 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 			}
 		}
 	}
+}
+
+static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type) /* {{{ */
+{
+	zend_op_array *res;
+	bool failed;
+
+	if (!file_handle || !file_handle->filename) {
+		return phar_orig_compile_file(file_handle, type);
+	}
+	/* Opcache has prepared and read it. */
+	if (!file_handle->buf) {
+		phar_prepare_file_handle(file_handle);
+	}
 
 	zend_try {
 		failed = false;
@@ -3320,10 +3329,6 @@ static zend_op_array *phar_compile_file(zend_file_handle *file_handle, int type)
 		failed = true;
 		res = NULL;
 	} zend_end_try();
-
-	if (name) {
-		zend_string_release(name);
-	}
 
 	if (failed) {
 		zend_bailout();
@@ -3416,6 +3421,7 @@ PHP_MINIT_FUNCTION(phar) /* {{{ */
 
 	phar_orig_compile_file = zend_compile_file;
 	zend_compile_file = phar_compile_file;
+	zend_prepare_file_handle = phar_prepare_file_handle;
 
 	phar_save_resolve_path = zend_resolve_path;
 	zend_resolve_path = phar_resolve_path;
@@ -3437,6 +3443,7 @@ PHP_MSHUTDOWN_FUNCTION(phar) /* {{{ */
 
 	if (zend_compile_file == phar_compile_file) {
 		zend_compile_file = phar_orig_compile_file;
+		zend_prepare_file_handle = NULL;
 	}
 
 	if (PHAR_G(manifest_cached)) {

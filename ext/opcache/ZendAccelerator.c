@@ -1977,10 +1977,13 @@ static zend_persistent_script *opcache_compile_file(zend_file_handle *file_handl
 	}
 
 	/* Read the file before anything is recorded: another coroutine may run while this one waits for it, and what that one
-	 * reports and declares is not of this file. Of an archive phar_compile_file() reads another file, or in another way. */
+	 * reports and declares is not of this file. */
 	char *buf;
 	size_t size;
-	if (!is_phar_file(file_handle->filename) && zend_stream_fixup(file_handle, &buf, &size) == FAILURE) {
+	if (zend_prepare_file_handle) {
+		zend_prepare_file_handle(file_handle);
+	}
+	if (zend_stream_fixup(file_handle, &buf, &size) == FAILURE) {
 		*op_array_p = NULL;
 		if (!EG(exception)) {
 			if (type == ZEND_REQUIRE) {

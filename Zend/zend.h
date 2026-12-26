@@ -382,6 +382,8 @@ extern void (*zend_printf_to_smart_string)(smart_string *buf, const char *format
 extern void (*zend_printf_to_smart_str)(smart_str *buf, const char *format, va_list ap);
 extern ZEND_API char *(*zend_getenv)(const char *name, size_t name_len);
 extern ZEND_API zend_string *(*zend_resolve_path)(zend_string *filename);
+/* Sets what is to be read of a script that is an archive. NULL without ext/phar. */
+extern ZEND_API void (*zend_prepare_file_handle)(zend_file_handle *handle);
 /* Generate 'size' random bytes into 'bytes' with the OS CSPRNG. */
 extern ZEND_ATTRIBUTE_NONNULL ZEND_API zend_result (*zend_random_bytes)(
 		void *bytes, size_t size, char *errstr, size_t errstr_size);
