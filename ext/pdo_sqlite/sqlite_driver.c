@@ -246,6 +246,8 @@ static bool sqlite_handle_preparer(pdo_dbh_t *dbh, zend_string *sql, pdo_stmt_t 
 	}
 
 	i = sqlite3_prepare_v2(H->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &S->stmt, &tail);
+	pdo_sqlite_rethrow_bailout(H);
+
 	if (i == SQLITE_OK) {
 		/* Stash the cache key for stmt_dtor's insertion attempt. */
 		if (H->stmt_cache != NULL) {
@@ -263,7 +265,10 @@ static zend_long sqlite_handle_doer(pdo_dbh_t *dbh, const zend_string *sql)
 {
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
-	if (sqlite3_exec(H->db, ZSTR_VAL(sql), NULL, NULL, NULL) != SQLITE_OK) {
+	const int rc = sqlite3_exec(H->db, ZSTR_VAL(sql), NULL, NULL, NULL);
+	pdo_sqlite_rethrow_bailout(H);
+
+	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
 		return -1;
 	} else {
@@ -323,7 +328,10 @@ static bool sqlite_handle_begin(pdo_dbh_t *dbh)
 			break;
 	}
 
-	if (sqlite3_exec(H->db, begin_statement, NULL, NULL, NULL) != SQLITE_OK) {
+	const int rc = sqlite3_exec(H->db, begin_statement, NULL, NULL, NULL);
+	pdo_sqlite_rethrow_bailout(H);
+
+	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
 		return false;
 	}
@@ -334,7 +342,10 @@ static bool sqlite_handle_commit(pdo_dbh_t *dbh)
 {
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
-	if (sqlite3_exec(H->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+	const int rc = sqlite3_exec(H->db, "COMMIT", NULL, NULL, NULL);
+	pdo_sqlite_rethrow_bailout(H);
+
+	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
 		return false;
 	}
@@ -345,7 +356,10 @@ static bool sqlite_handle_rollback(pdo_dbh_t *dbh)
 {
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
 
-	if (sqlite3_exec(H->db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK) {
+	const int rc = sqlite3_exec(H->db, "ROLLBACK", NULL, NULL, NULL);
+	pdo_sqlite_rethrow_bailout(H);
+
+	if (rc != SQLITE_OK) {
 		pdo_sqlite_error(dbh);
 		return false;
 	}
@@ -550,21 +564,37 @@ static int do_callback(zend_fcall_info_cache *fcc, int argc, sqlite3_value **arg
 	return ret;
 }
 
+/* do_callback() for SQLite, which no bailout may leave. */
+static void do_callback_guarded(zend_fcall_info_cache *fcc, int argc, sqlite3_value **argv, sqlite3_context *context, int is_agg)
+{
+	if (EXPECTED(!PDO_SQLITE_G(bailout))) {
+		zend_try {
+			do_callback(fcc, argc, argv, context, is_agg);
+		} zend_catch {
+			PDO_SQLITE_G(bailout) = true;
+		} zend_end_try();
+	}
+
+	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
+		sqlite3_result_error(context, "fatal error in a callback", -1);
+	}
+}
+
 static void php_sqlite3_func_step_callback(sqlite3_context *context, int argc, sqlite3_value **argv)
 {
 	struct pdo_sqlite_func *func = (struct pdo_sqlite_func*)sqlite3_user_data(context);
 
-	do_callback(&func->step, argc, argv, context, 1);
+	do_callback_guarded(&func->step, argc, argv, context, 1);
 }
 
 static void php_sqlite3_func_final_callback(sqlite3_context *context)
 {
 	struct pdo_sqlite_func *func = (struct pdo_sqlite_func*)sqlite3_user_data(context);
 
-	do_callback(&func->fini, 0, NULL, context, 1);
+	do_callback_guarded(&func->fini, 0, NULL, context, 1);
 }
 
-static int php_sqlite3_collation_callback(void *context, int string1_len, const void *string1, int string2_len, const void *string2)
+static int php_sqlite3_collation_call(void *context, int string1_len, const void *string1, int string2_len, const void *string2)
 {
 	int ret = 0;
 	zval zargs[2];
@@ -595,11 +625,29 @@ static int php_sqlite3_collation_callback(void *context, int string1_len, const 
 	return ret;
 }
 
+static int php_sqlite3_collation_callback(void *context, int string1_len, const void *string1, int string2_len, const void *string2)
+{
+	int ret = 0;
+
+	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
+		return ret;
+	}
+
+	zend_try {
+		ret = php_sqlite3_collation_call(context, string1_len, string1, string2_len, string2);
+	} zend_catch {
+		PDO_SQLITE_G(bailout) = true;
+		ret = 0;
+	} zend_end_try();
+
+	return ret;
+}
+
 static void php_sqlite3_func_callback(sqlite3_context *context, int argc, sqlite3_value **argv)
 {
 	struct pdo_sqlite_func *func = (struct pdo_sqlite_func*)sqlite3_user_data(context);
 
-	do_callback(&func->func, argc, argv, context, 0);
+	do_callback_guarded(&func->func, argc, argv, context, 0);
 }
 
 /* ----- pool registry: per-template UDF/collation table -------------------
@@ -1131,7 +1179,7 @@ static char *make_filename_safe(const char *filename)
 	} \
 } while (0)
 
-static int authorizer(void *autharg, int access_type, const char *arg1, const char *arg2,
+static int authorizer_call(void *autharg, int access_type, const char *arg1, const char *arg2,
 		const char *arg3, const char *arg4)
 {
 	if (PG(open_basedir) && *PG(open_basedir)) {
@@ -1194,6 +1242,48 @@ static int authorizer(void *autharg, int access_type, const char *arg1, const ch
 	return authreturn;
 }
 
+static int authorizer(void *autharg, int access_type, const char *arg1, const char *arg2,
+		const char *arg3, const char *arg4)
+{
+	int ret = SQLITE_DENY;
+
+	if (UNEXPECTED(PDO_SQLITE_G(bailout))) {
+		return ret;
+	}
+
+	zend_try {
+		ret = authorizer_call(autharg, access_type, arg1, arg2, arg3, arg4);
+	} zend_catch {
+		PDO_SQLITE_G(bailout) = true;
+		ret = SQLITE_DENY;
+	} zend_end_try();
+
+	return ret;
+}
+
+/* Turns the commit into a rollback: a collation that failed has given no order, and an index built
+ * with it would be corrupt. */
+static int pdo_sqlite_commit_hook(void *arg)
+{
+	return PDO_SQLITE_G(bailout);
+}
+
+void pdo_sqlite_rethrow_bailout(pdo_sqlite_db_handle *H)
+{
+	if (EXPECTED(!PDO_SQLITE_G(bailout))) {
+		return;
+	}
+
+	if (H != NULL && !sqlite3_get_autocommit(H->db)) {
+		sqlite3_set_authorizer(H->db, NULL, NULL);
+		sqlite3_exec(H->db, "ROLLBACK", NULL, NULL, NULL);
+		sqlite3_set_authorizer(H->db, authorizer, H);
+	}
+
+	PDO_SQLITE_G(bailout) = false;
+	zend_bailout();
+}
+
 static int pdo_sqlite_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{ */
 {
 	pdo_sqlite_db_handle *H;
@@ -1234,6 +1324,7 @@ static int pdo_sqlite_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{
 	}
 
 	sqlite3_set_authorizer(H->db, authorizer, H);
+	sqlite3_commit_hook(H->db, pdo_sqlite_commit_hook, NULL);
 
 	if (driver_options) {
 		timeout = pdo_attr_lval(driver_options, PDO_ATTR_TIMEOUT, timeout);

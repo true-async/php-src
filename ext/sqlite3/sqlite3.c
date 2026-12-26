@@ -35,6 +35,8 @@ ZEND_DECLARE_MODULE_GLOBALS(sqlite3)
 
 static PHP_GINIT_FUNCTION(sqlite3);
 static int php_sqlite3_authorizer(void *autharg, int action, const char *arg1, const char *arg2, const char *arg3, const char *arg4);
+static int php_sqlite3_commit_hook(void *arg);
+static void php_sqlite3_rethrow_bailout(php_sqlite3_db_object *db_obj);
 static void sqlite3_param_dtor(zval *data);
 static int php_sqlite3_compare_stmt_free(php_sqlite3_stmt **stmt_obj_ptr, php_sqlite3_stmt *statement);
 static zend_always_inline void php_sqlite3_fetch_one(int n_cols, php_sqlite3_result *result_obj, zend_long mode, zval *result);
@@ -163,6 +165,7 @@ PHP_METHOD(SQLite3, open)
 	db_obj->authorizer_fcc = empty_fcall_info_cache;
 
 	sqlite3_set_authorizer(db_obj->db, php_sqlite3_authorizer, db_obj);
+	sqlite3_commit_hook(db_obj->db, php_sqlite3_commit_hook, NULL);
 
 #if SQLITE_VERSION_NUMBER >= 3026000
 	if (SQLITE3G(dbconfig_defensive)) {
@@ -192,6 +195,7 @@ PHP_METHOD(SQLite3, close)
 			RETURN_THROWS();
 		}
 		zend_llist_clean(&(db_obj->free_list));
+		php_sqlite3_rethrow_bailout(db_obj);
 		if(db_obj->db) {
 			errcode = sqlite3_close(db_obj->db);
 			if (errcode != SQLITE_OK) {
@@ -203,6 +207,19 @@ PHP_METHOD(SQLite3, close)
 	}
 
 	RETURN_TRUE;
+}
+/* }}} */
+
+static int php_sqlite3_exec(php_sqlite3_db_object *db_obj, zend_string *sql, char **errtext) /* {{{ */
+{
+	const int errcode = sqlite3_exec(db_obj->db, ZSTR_VAL(sql), NULL, NULL, errtext);
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		sqlite3_free(*errtext);
+		php_sqlite3_rethrow_bailout(db_obj);
+	}
+
+	return errcode;
 }
 /* }}} */
 
@@ -222,7 +239,7 @@ PHP_METHOD(SQLite3, exec)
 
 	SQLITE3_CHECK_INITIALIZED(db_obj, db_obj->initialised, SQLite3)
 
-	errcode = sqlite3_exec(db_obj->db, ZSTR_VAL(sql), NULL, NULL, &errtext);
+	errcode = php_sqlite3_exec(db_obj, sql, &errtext);
 
 	if (errcode != SQLITE_OK) {
 		php_sqlite3_error(db_obj, errcode, "%s", errtext);
@@ -519,6 +536,7 @@ PHP_METHOD(SQLite3, prepare)
 	Z_ADDREF_P(object);
 
 	errcode = sqlite3_prepare_v2(db_obj->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &(stmt_obj->stmt), NULL);
+	php_sqlite3_rethrow_bailout(db_obj);
 	if (errcode != SQLITE_OK) {
 		php_sqlite3_error(db_obj, errcode, "Unable to prepare statement: %s", sqlite3_errmsg(db_obj->db));
 		zval_ptr_dtor(return_value);
@@ -557,7 +575,7 @@ PHP_METHOD(SQLite3, query)
 	/* If there was no return value then just execute the query */
 	if (!USED_RET()) {
 		int errcode;
-		errcode = sqlite3_exec(db_obj->db, ZSTR_VAL(sql), NULL, NULL, &errtext);
+		errcode = php_sqlite3_exec(db_obj, sql, &errtext);
 		if (errcode != SQLITE_OK) {
 			php_sqlite3_error(db_obj, errcode, "%s", errtext);
 			sqlite3_free(errtext);
@@ -571,6 +589,7 @@ PHP_METHOD(SQLite3, query)
 	Z_ADDREF_P(object);
 
 	return_code = sqlite3_prepare_v2(db_obj->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &(stmt_obj->stmt), NULL);
+	php_sqlite3_rethrow_bailout(db_obj);
 	if (return_code != SQLITE_OK) {
 		php_sqlite3_error(db_obj, return_code, "Unable to prepare statement: %s", sqlite3_errmsg(db_obj->db));
 		zval_ptr_dtor(&stmt);
@@ -588,12 +607,20 @@ PHP_METHOD(SQLite3, query)
 
 	return_code = sqlite3_step(result->stmt_obj->stmt);
 
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		/* Not in the list of the connection yet, so nobody else would */
+		sqlite3_finalize(stmt_obj->stmt);
+		stmt_obj->initialised = false;
+		php_sqlite3_rethrow_bailout(db_obj);
+	}
+
 	switch (return_code) {
 		case SQLITE_ROW: /* Valid Row */
 		case SQLITE_DONE: /* Valid but no results */
 		{
 			zend_llist_add_element(&(db_obj->free_list), &stmt_obj);
 			sqlite3_reset(result->stmt_obj->stmt);
+			php_sqlite3_rethrow_bailout(db_obj);
 			break;
 		}
 		default:
@@ -696,7 +723,7 @@ PHP_METHOD(SQLite3, querySingle)
 	/* If there was no return value then just execute the query */
 	if (!USED_RET()) {
 		int errcode;
-		errcode = sqlite3_exec(db_obj->db, ZSTR_VAL(sql), NULL, NULL, &errtext);
+		errcode = php_sqlite3_exec(db_obj, sql, &errtext);
 		if (errcode != SQLITE_OK) {
 			php_sqlite3_error(db_obj, errcode, "%s", errtext);
 			sqlite3_free(errtext);
@@ -705,12 +732,18 @@ PHP_METHOD(SQLite3, querySingle)
 	}
 
 	return_code = sqlite3_prepare_v2(db_obj->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &stmt, NULL);
+	php_sqlite3_rethrow_bailout(db_obj);
 	if (return_code != SQLITE_OK) {
 		php_sqlite3_error(db_obj, return_code, "Unable to prepare statement: %s", sqlite3_errmsg(db_obj->db));
 		RETURN_FALSE;
 	}
 
 	return_code = sqlite3_step(stmt);
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		sqlite3_finalize(stmt);
+		php_sqlite3_rethrow_bailout(db_obj);
+	}
 
 	switch (return_code) {
 		case SQLITE_ROW: /* Valid Row */
@@ -745,6 +778,7 @@ PHP_METHOD(SQLite3, querySingle)
 		RETVAL_FALSE;
 	}
 	sqlite3_finalize(stmt);
+	php_sqlite3_rethrow_bailout(db_obj);
 }
 /* }}} */
 
@@ -894,11 +928,28 @@ static int sqlite3_do_callback(zend_fcall_info_cache *fcc, uint32_t argc, sqlite
 }
 /* }}}*/
 
+/* sqlite3_do_callback() for SQLite, which no bailout may leave. */
+static void sqlite3_do_callback_guarded(zend_fcall_info_cache *fcc, uint32_t argc, sqlite3_value **argv, sqlite3_context *context, int is_agg) /* {{{ */
+{
+	if (EXPECTED(!SQLITE3G(bailout))) {
+		zend_try {
+			sqlite3_do_callback(fcc, argc, argv, context, is_agg);
+		} zend_catch {
+			SQLITE3G(bailout) = true;
+		} zend_end_try();
+	}
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		sqlite3_result_error(context, "fatal error in a callback", -1);
+	}
+}
+/* }}}*/
+
 static void php_sqlite3_callback_func(sqlite3_context *context, int argc, sqlite3_value **argv) /* {{{ */
 {
 	php_sqlite3_func *func = (php_sqlite3_func *)sqlite3_user_data(context);
 
-	sqlite3_do_callback(&func->func, argc, argv, context, 0);
+	sqlite3_do_callback_guarded(&func->func, argc, argv, context, 0);
 }
 /* }}}*/
 
@@ -909,7 +960,7 @@ static void php_sqlite3_callback_step(sqlite3_context *context, int argc, sqlite
 
 	agg_context->row_count++;
 
-	sqlite3_do_callback(&func->step, argc, argv, context, 1);
+	sqlite3_do_callback_guarded(&func->step, argc, argv, context, 1);
 }
 /* }}} */
 
@@ -920,11 +971,11 @@ static void php_sqlite3_callback_final(sqlite3_context *context) /* {{{ */
 
 	agg_context->row_count = 0;
 
-	sqlite3_do_callback(&func->fini, 0, NULL, context, 1);
+	sqlite3_do_callback_guarded(&func->fini, 0, NULL, context, 1);
 }
 /* }}} */
 
-static int php_sqlite3_callback_compare(void *coll, int a_len, const void *a, int b_len, const void* b) /* {{{ */
+static int php_sqlite3_call_compare(void *coll, int a_len, const void *a, int b_len, const void* b) /* {{{ */
 {
 	php_sqlite3_collation *collation = (php_sqlite3_collation*)coll;
 	zval zargs[2];
@@ -975,6 +1026,53 @@ static int php_sqlite3_callback_compare(void *coll, int a_len, const void *a, in
 	zval_ptr_dtor(&retval);
 
 	return ret;
+}
+/* }}} */
+
+static int php_sqlite3_callback_compare(void *coll, int a_len, const void *a, int b_len, const void* b) /* {{{ */
+{
+	int ret = 0;
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		return ret;
+	}
+
+	zend_try {
+		ret = php_sqlite3_call_compare(coll, a_len, a, b_len, b);
+	} zend_catch {
+		SQLITE3G(bailout) = true;
+		ret = 0;
+	} zend_end_try();
+
+	return ret;
+}
+/* }}} */
+
+/* Turns the commit into a rollback: a collation that failed has given no order, and an index built
+ * with it would be corrupt. */
+static int php_sqlite3_commit_hook(void *arg) /* {{{ */
+{
+	return SQLITE3G(bailout);
+}
+/* }}} */
+
+/* To be called after every SQLite function that may call a callback. A bailout may not jump over
+ * the frames of SQLite: the mutex of the connection would stay locked, and the statement half way.
+ * An open transaction of db_obj, which may be NULL, is rolled back, for the reason given above. */
+static void php_sqlite3_rethrow_bailout(php_sqlite3_db_object *db_obj) /* {{{ */
+{
+	if (EXPECTED(!SQLITE3G(bailout))) {
+		return;
+	}
+
+	if (db_obj != NULL && !sqlite3_get_autocommit(db_obj->db)) {
+		sqlite3_set_authorizer(db_obj->db, NULL, NULL);
+		sqlite3_exec(db_obj->db, "ROLLBACK", NULL, NULL, NULL);
+		sqlite3_set_authorizer(db_obj->db, php_sqlite3_authorizer, db_obj);
+	}
+
+	SQLITE3G(bailout) = false;
+	zend_bailout();
 }
 /* }}} */
 
@@ -1479,7 +1577,10 @@ PHP_METHOD(SQLite3Stmt, reset)
 	SQLITE3_CHECK_INITIALIZED(stmt_obj->db_obj, stmt_obj->initialised, SQLite3);
 	SQLITE3_CHECK_INITIALIZED_STMT(stmt_obj->stmt, SQLite3Stmt);
 
-	if (sqlite3_reset(stmt_obj->stmt) != SQLITE_OK) {
+	const int errcode = sqlite3_reset(stmt_obj->stmt);
+	php_sqlite3_rethrow_bailout(stmt_obj->db_obj);
+
+	if (errcode != SQLITE_OK) {
 		php_sqlite3_error(stmt_obj->db_obj, sqlite3_errcode(sqlite3_db_handle(stmt_obj->stmt)), "Unable to reset statement: %s", sqlite3_errmsg(sqlite3_db_handle(stmt_obj->stmt)));
 		RETURN_FALSE;
 	}
@@ -1595,7 +1696,10 @@ PHP_METHOD(SQLite3Stmt, setExplain)
 		SQLITE3_CHECK_INITIALIZED(stmt_obj->db_obj, stmt_obj->initialised, SQLite3);
 		SQLITE3_CHECK_INITIALIZED_STMT(stmt_obj->stmt, SQLite3Stmt);
 
-		RETURN_BOOL(sqlite3_stmt_explain(stmt_obj->stmt, (int)mode) == SQLITE_OK);
+		const int errcode = sqlite3_stmt_explain(stmt_obj->stmt, (int)mode);
+		php_sqlite3_rethrow_bailout(stmt_obj->db_obj);
+
+		RETURN_BOOL(errcode == SQLITE_OK);
 #ifdef __APPLE__
 	} else {
 		zend_throw_error(NULL, "explain statement unsupported");
@@ -1873,6 +1977,19 @@ PHP_METHOD(SQLite3Stmt, bindValue)
 
 #undef PHP_SQLITE3_SET_TYPE
 
+static int php_sqlite3_step(php_sqlite3_stmt *stmt_obj) /* {{{ */
+{
+	const int return_code = sqlite3_step(stmt_obj->stmt);
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		sqlite3_reset(stmt_obj->stmt);
+		php_sqlite3_rethrow_bailout(stmt_obj->db_obj);
+	}
+
+	return return_code;
+}
+/* }}} */
+
 /* {{{ Executes a prepared statement and returns a result set object. */
 PHP_METHOD(SQLite3Stmt, execute)
 {
@@ -1890,6 +2007,7 @@ PHP_METHOD(SQLite3Stmt, execute)
 
 	/* Always reset statement before execution, see bug #77051 */
 	sqlite3_reset(stmt_obj->stmt);
+	php_sqlite3_rethrow_bailout(stmt_obj->db_obj);
 
 	/* Bind parameters to the statement */
 	bind_rc = php_sqlite3_bind_params(stmt_obj);
@@ -1898,13 +2016,14 @@ PHP_METHOD(SQLite3Stmt, execute)
 		RETURN_FALSE;
 	}
 
-	return_code = sqlite3_step(stmt_obj->stmt);
+	return_code = php_sqlite3_step(stmt_obj);
 
 	switch (return_code) {
 		case SQLITE_ROW: /* Valid Row */
 		case SQLITE_DONE: /* Valid but no results */
 		{
 			sqlite3_reset(stmt_obj->stmt);
+			php_sqlite3_rethrow_bailout(stmt_obj->db_obj);
 			object_init_ex(return_value, php_sqlite3_result_entry);
 			result = Z_SQLITE3_RESULT_P(return_value);
 
@@ -1960,6 +2079,7 @@ PHP_METHOD(SQLite3Stmt, __construct)
 	Z_ADDREF_P(db_zval);
 
 	errcode = sqlite3_prepare_v2(db_obj->db, ZSTR_VAL(sql), ZSTR_LEN(sql), &(stmt_obj->stmt), NULL);
+	php_sqlite3_rethrow_bailout(db_obj);
 	if (errcode != SQLITE_OK) {
 		php_sqlite3_error(db_obj, errcode, "Unable to prepare statement: %s", sqlite3_errmsg(db_obj->db));
 		RETURN_FALSE;
@@ -2058,7 +2178,7 @@ PHP_METHOD(SQLite3Result, fetchArray)
 
 	SQLITE3_CHECK_INITIALIZED(result_obj->db_obj, result_obj->stmt_obj->initialised, SQLite3Result)
 
-	ret = sqlite3_step(result_obj->stmt_obj->stmt);
+	ret = php_sqlite3_step(result_obj->stmt_obj);
 	switch (ret) {
 		case SQLITE_ROW:
 			/* If there was no return value then just skip fetching */
@@ -2128,7 +2248,7 @@ PHP_METHOD(SQLite3Result, fetchAll)
 	array_init(return_value);
 
 	while (!done) {
-		int step = sqlite3_step(result_obj->stmt_obj->stmt);
+		int step = php_sqlite3_step(result_obj->stmt_obj);
 
 		switch (step) {
 		case SQLITE_ROW: {
@@ -2166,7 +2286,10 @@ PHP_METHOD(SQLite3Result, reset)
 
 	sqlite3result_clear_column_names_cache(result_obj);
 
-	if (sqlite3_reset(result_obj->stmt_obj->stmt) != SQLITE_OK) {
+	const int errcode = sqlite3_reset(result_obj->stmt_obj->stmt);
+	php_sqlite3_rethrow_bailout(result_obj->db_obj);
+
+	if (errcode != SQLITE_OK) {
 		RETURN_FALSE;
 	}
 
@@ -2195,6 +2318,8 @@ PHP_METHOD(SQLite3Result, finalize)
 		sqlite3_reset(result_obj->stmt_obj->stmt);
 	}
 
+	php_sqlite3_rethrow_bailout(result_obj->db_obj);
+
 	RETURN_TRUE;
 }
 /* }}} */
@@ -2207,7 +2332,7 @@ PHP_METHOD(SQLite3Result, __construct)
 /* }}} */
 
 /* {{{ Authorization Callback */
-static int php_sqlite3_authorizer(void *autharg, int action, const char *arg1, const char *arg2, const char *arg3, const char *arg4)
+static int php_sqlite3_call_authorizer(void *autharg, int action, const char *arg1, const char *arg2, const char *arg3, const char *arg4)
 {
 	/* Check open_basedir restrictions first */
 	if (PG(open_basedir) && *PG(open_basedir)) {
@@ -2273,7 +2398,9 @@ static int php_sqlite3_authorizer(void *autharg, int action, const char *arg1, c
 		bailout = true;
 	} zend_end_try();
 	db_obj->in_callback--;
-	if (Z_ISUNDEF(retval)) {
+	if (bailout) {
+		/* The fatal error has printed itself, and there is no frame to throw from. */
+	} else if (Z_ISUNDEF(retval)) {
 		php_sqlite3_error(db_obj, 0, "An error occurred while invoking the authorizer callback");
 	} else {
 		if (Z_TYPE(retval) != IS_LONG) {
@@ -2299,6 +2426,25 @@ static int php_sqlite3_authorizer(void *autharg, int action, const char *arg1, c
 		zend_bailout();
 	}
 	return authreturn;
+}
+/* }}} */
+
+static int php_sqlite3_authorizer(void *autharg, int action, const char *arg1, const char *arg2, const char *arg3, const char *arg4) /* {{{ */
+{
+	int ret = SQLITE_DENY;
+
+	if (UNEXPECTED(SQLITE3G(bailout))) {
+		return ret;
+	}
+
+	zend_try {
+		ret = php_sqlite3_call_authorizer(autharg, action, arg1, arg2, arg3, arg4);
+	} zend_catch {
+		SQLITE3G(bailout) = true;
+		ret = SQLITE_DENY;
+	} zend_end_try();
+
+	return ret;
 }
 /* }}} */
 
@@ -2434,6 +2580,8 @@ static void php_sqlite3_stmt_object_free_storage(zend_object *object) /* {{{ */
 	if (intern->initialised) {
 		zend_llist_del_element(&(intern->db_obj->free_list), intern,
 			(int (*)(void *, void *)) php_sqlite3_compare_stmt_free);
+		/* An aggregate that was not at its end is finalized with its statement. The connection may be gone. */
+		php_sqlite3_rethrow_bailout(NULL);
 	}
 
 	if (intern->db_obj) {
@@ -2453,6 +2601,7 @@ static void php_sqlite3_result_object_free_storage(zend_object *object) /* {{{ *
 	if (intern->stmt_obj) {
 		if (intern->stmt_obj->initialised) {
 			sqlite3_reset(intern->stmt_obj->stmt);
+			php_sqlite3_rethrow_bailout(NULL);
 		}
 
 		OBJ_RELEASE(&intern->stmt_obj->zo);

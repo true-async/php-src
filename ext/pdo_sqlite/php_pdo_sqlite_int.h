@@ -18,6 +18,18 @@
 #include <sqlite3.h>
 #include "ext/pdo/pdo_pool.h"
 
+ZEND_BEGIN_MODULE_GLOBALS(pdo_sqlite)
+	/* A fatal error in a callback, kept until SQLite has returned: see pdo_sqlite_rethrow_bailout() */
+	bool bailout;
+ZEND_END_MODULE_GLOBALS(pdo_sqlite)
+
+#if defined(ZTS) && defined(COMPILE_DL_PDO_SQLITE)
+ZEND_TSRMLS_CACHE_EXTERN()
+#endif
+
+ZEND_EXTERN_MODULE_GLOBALS(pdo_sqlite)
+#define PDO_SQLITE_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(pdo_sqlite, v)
+
 typedef struct {
 	const char *file;
 	int line;
@@ -123,6 +135,12 @@ extern void pdo_sqlite_pool_registry_free(pdo_sqlite_pool_registry *reg);
  * slot's sqlite3* on first hand-off; no-op afterwards. Also flips the
  * template's `frozen` flag. */
 extern bool pdo_sqlite_pool_before_acquire(pdo_dbh_t *slot_dbh);
+
+/* To be called after every SQLite function that may call a callback. A bailout may not jump over
+ * the frames of SQLite: the mutex of the connection would stay locked, and the statement half way.
+ * An open transaction of H, which may be NULL, is rolled back: a collation that failed has given no
+ * order. */
+extern void pdo_sqlite_rethrow_bailout(pdo_sqlite_db_handle *H);
 
 extern const struct pdo_stmt_methods sqlite_stmt_methods;
 
