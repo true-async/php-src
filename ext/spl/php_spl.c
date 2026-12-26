@@ -271,18 +271,14 @@ static bool spl_autoload(zend_string *lc_name, const char *ext, size_t ext_len) 
 	bool ret = false;
 	zend_stream_init_filename_ex(&file_handle, class_file);
 	if (php_stream_open_for_zend_ex(&file_handle, USE_PATH|STREAM_OPEN_FOR_INCLUDE) == SUCCESS) {
-		zend_string *opened_path;
 		if (!file_handle.opened_path) {
 			file_handle.opened_path = zend_string_copy(class_file);
 		}
-		opened_path = zend_string_copy(file_handle.opened_path);
-		zend_op_array *new_op_array = NULL;
-		zval *state = zend_hash_add_empty_element(&EG(included_files), opened_path);
-		if (state) {
-			new_op_array = zend_compile_once_file(state, &file_handle, ZEND_REQUIRE);
-		}
-		zend_string_release_ex(opened_path, false);
-		if (new_op_array) {
+		zend_op_array *new_op_array = zend_compile_once_file(&file_handle, ZEND_REQUIRE);
+		if (new_op_array == ZEND_FAKE_OP_ARRAY) {
+			/* Another coroutine may have run the file meanwhile. */
+			ret = zend_hash_exists(EG(class_table), lc_name);
+		} else if (new_op_array) {
 			uint32_t orig_jit_trace_num = EG(jit_trace_num);
 
 			ZVAL_UNDEF(&result);
