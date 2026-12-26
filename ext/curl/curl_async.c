@@ -956,6 +956,9 @@ static int multi_timer_cb(CURLM *multi, const long timeout_ms, void *user_p)
 	// Initialize the callback with the event reference
 	async_event_callback->curl_m_event = async_event;
 
+	/* A transfer that the script has left unfinished does not keep it. */
+	ZEND_ASYNC_EVENT_SET_BACKGROUND(&timer_event->base);
+
 	if (!timer_event->base.add_callback(&timer_event->base, &async_event_callback->base)) {
 		timer_event->base.stop(&timer_event->base);
 		timer_event->base.dispose(&timer_event->base);
@@ -1065,6 +1068,7 @@ static int multi_socket_cb(CURL *curl, const curl_socket_t socket_fd, const int 
 		);
 
 		poll_callback->curl_m_event = async_event;
+		ZEND_ASYNC_EVENT_SET_BACKGROUND(&socket_event->base);
 
 		// Register callback
 		if (!socket_event->base.add_callback(&socket_event->base, &poll_callback->base)) {

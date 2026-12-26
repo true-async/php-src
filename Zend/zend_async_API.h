@@ -1071,6 +1071,12 @@ typedef struct {
  */
 #define ZEND_ASYNC_EVENT_F_HIDDEN (1u << 10)
 #define ZEND_ASYNC_EVENT_F_BAILOUT (1u << 11) /* event is in bailout — skip PHP handlers */
+/*
+ * Background event flag: the event may still wake a coroutine, so it counts for deadlock detection, but it does not
+ * keep a script whose coroutines have all ended: an open FileSystemWatcher, a pending signal(), a transfer of
+ * curl_multi_exec(). Set it before start(); ZEND_ASYNC_EVENT_LEAVE_BACKGROUND(ev) takes it back at any time.
+ */
+#define ZEND_ASYNC_EVENT_F_BACKGROUND (1u << 12)
 
 #define ZEND_ASYNC_EVENT_REFERENCE_PREFIX ((uint32_t) 0x80) /* prefix for reference structures */
 
@@ -1124,6 +1130,8 @@ typedef struct {
 #define ZEND_ASYNC_EVENT_SET_HIDDEN(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_HIDDEN)
 #define ZEND_ASYNC_EVENT_CLR_HIDDEN(ev) ((ev)->flags &= ~ZEND_ASYNC_EVENT_F_HIDDEN)
 #define ZEND_ASYNC_EVENT_IS_HIDDEN(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_HIDDEN) != 0)
+#define ZEND_ASYNC_EVENT_SET_BACKGROUND(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_BACKGROUND)
+#define ZEND_ASYNC_EVENT_IS_BACKGROUND(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_BACKGROUND) != 0)
 
 #define ZEND_ASYNC_EVENT_SET_BAILOUT(ev) ((ev)->flags |= ZEND_ASYNC_EVENT_F_BAILOUT)
 #define ZEND_ASYNC_EVENT_IS_BAILOUT(ev) (((ev)->flags & ZEND_ASYNC_EVENT_F_BAILOUT) != 0)
@@ -2278,6 +2286,9 @@ typedef struct {
 	 * avoids the realloc race a shared global vector would have when
 	 * worker threads register lazily from request-shutdown paths. */
 	zend_coroutine_switch_handlers_vector_t main_coroutine_start_handlers;
+
+	/* How many of active_event_count are background events */
+	unsigned int background_event_count;
 } zend_async_globals_t;
 
 BEGIN_EXTERN_C()
@@ -2310,6 +2321,7 @@ END_EXTERN_C()
 #define ZEND_ASYNC_IS_SCHEDULER_CONTEXT (ZEND_ASYNC_G(in_scheduler_context) == true)
 #define ZEND_ASYNC_ACTIVE_COROUTINE_COUNT ZEND_ASYNC_G(active_coroutine_count)
 #define ZEND_ASYNC_ACTIVE_EVENT_COUNT ZEND_ASYNC_G(active_event_count)
+#define ZEND_ASYNC_BACKGROUND_EVENT_COUNT ZEND_ASYNC_G(background_event_count)
 #define ZEND_ASYNC_GRACEFUL_SHUTDOWN ZEND_ASYNC_G(graceful_shutdown)
 #define ZEND_ASYNC_EXIT_EXCEPTION ZEND_ASYNC_G(exit_exception)
 #define ZEND_ASYNC_CURRENT_COROUTINE ZEND_ASYNC_G(coroutine)
@@ -2331,6 +2343,9 @@ END_EXTERN_C()
 			} else { \
 				ZEND_ASSERT("The event count is already max."); \
 			} \
+			if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_BACKGROUND(ev))) { \
+				ZEND_ASYNC_G(background_event_count)++; \
+			} \
 		} \
 	} while (0)
 
@@ -2342,6 +2357,18 @@ END_EXTERN_C()
 			} else { \
 				ZEND_ASSERT("The event count is already zero."); \
 			} \
+			if (UNEXPECTED(ZEND_ASYNC_EVENT_IS_BACKGROUND(ev))) { \
+				ZEND_ASYNC_G(background_event_count)--; \
+			} \
+		} \
+	} while (0)
+
+/* For an event that was started */
+#define ZEND_ASYNC_EVENT_LEAVE_BACKGROUND(ev) \
+	do { \
+		if (ZEND_ASYNC_EVENT_IS_BACKGROUND(ev)) { \
+			(ev)->flags &= ~ZEND_ASYNC_EVENT_F_BACKGROUND; \
+			ZEND_ASYNC_G(background_event_count)--; \
 		} \
 	} while (0)
 

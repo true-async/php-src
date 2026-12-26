@@ -330,6 +330,7 @@ static void internal_globals_ctor(zend_async_globals_t *globals)
 	globals->graceful_shutdown = false;
 	globals->active_coroutine_count = 0;
 	globals->active_event_count = 0;
+	globals->background_event_count = 0;
 	globals->coroutine = NULL;
 	globals->main_scope = NULL;
 	globals->scheduler = NULL;
