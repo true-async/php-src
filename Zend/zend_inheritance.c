@@ -3554,7 +3554,7 @@ static void zend_check_linking_not_begun(const zend_class_entry *ce) /* {{{ */
 }
 /* }}} */
 
-ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
+static zend_class_entry *zend_do_link_class_now(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
 {
 	/* Load parent/interface dependencies first, so we can still gracefully abort linking
 	 * with an exception and remove the class from the class table. This is only possible
@@ -3912,6 +3912,21 @@ ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string 
 }
 /* }}} */
 
+ZEND_API zend_class_entry *zend_do_link_class(zend_class_entry *ce, zend_string *lc_parent_name, const zend_string *key) /* {{{ */
+{
+	zend_class_entry *linked = NULL;
+
+	zend_try_unwinding {
+		linked = zend_do_link_class_now(ce, lc_parent_name, key);
+	} zend_catch_unwinding {
+		/* A class of opcache is linked as a copy, so the next one that declares it starts anew. */
+		Z_CE_P(zend_hash_find_known_hash(CG(class_table), key)) = ce;
+	} zend_end_try_unwinding();
+
+	return linked;
+}
+/* }}} */
+
 /* Check whether early binding is prevented due to unresolved types in inheritance checks. */
 static inheritance_status zend_can_early_bind(zend_class_entry *ce, const zend_class_entry *parent_ce) /* {{{ */
 {
@@ -4009,6 +4024,8 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 	inheritance_status status;
 	zend_class_entry *proto = NULL;
 	zend_class_entry *orig_linking_class;
+	zend_class_entry *const orig_ce = ce;
+	zend_string *const rtd_key = delayed_early_binding ? ((Bucket *) delayed_early_binding)->key : NULL;
 
 	if (ce->ce_flags & ZEND_ACC_LINKED) {
 		ZEND_ASSERT(ce->parent == NULL);
@@ -4091,6 +4108,18 @@ ZEND_API zend_class_entry *zend_try_early_bind(zend_class_entry *ce, zend_class_
 			if (!orig_record_errors) {
 				EG(record_errors) = false;
 				zend_free_recorded_errors();
+			}
+			/* The next one that declares the class has to meet the error, not that the name is in use. */
+			if (ZEND_ASYNC_G(is_unwinding)) {
+				HashTable *const table = CG(class_table);
+
+				if (rtd_key != NULL) {
+					zval *zv = zend_hash_find_known_hash(table, lcname);
+					Z_CE_P(zv) = orig_ce;
+					zend_hash_set_bucket_key(table, (Bucket *) zv, rtd_key);
+				} else if (EXPECTED(Z_PTR(table->arData[table->nNumUsed - 1].val) == ce)) {
+					zend_hash_discard(table, table->nNumUsed - 1);
+				}
 			}
 			zend_bailout();
 		} zend_end_try();

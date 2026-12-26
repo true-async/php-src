@@ -1296,6 +1296,10 @@ ZEND_API ZEND_COLD ZEND_NORETURN void _zend_bailout(const char *filename, uint32
 		zend_output_debug_string(1, "%s(%d) : Bailed out without a bailout address!", filename, lineno);
 		exit(-1);
 	}
+	/* The coroutine goes on, see zend_try_unwinding. */
+	if (UNEXPECTED(ZEND_ASYNC_G(is_unwinding))) {
+		LONGJMP(*EG(bailout), FAILURE);
+	}
 	gc_protect(1);
 	CG(unclean_shutdown) = 1;
 	CG(active_class_entry) = NULL;

@@ -366,7 +366,7 @@ static void zend_accel_do_delayed_early_binding(
 	CG(in_compilation) = orig_in_compilation;
 }
 
-zend_op_array* zend_accel_load_script(zend_persistent_script *persistent_script, bool from_shared_memory)
+static zend_op_array *zend_accel_declare_script(zend_persistent_script *persistent_script, bool from_shared_memory)
 {
 	zend_op_array *op_array;
 
@@ -415,6 +415,22 @@ zend_op_array* zend_accel_load_script(zend_persistent_script *persistent_script,
 	if (UNEXPECTED(!from_shared_memory)) {
 		free_persistent_script(persistent_script, 0); /* free only hashes */
 	}
+
+	return op_array;
+}
+
+zend_op_array* zend_accel_load_script(zend_persistent_script *persistent_script, bool from_shared_memory)
+{
+	zend_op_array *op_array = NULL;
+	zend_string *const orig_compiled_filename = CG(compiled_filename);
+	const bool orig_in_compilation = CG(in_compilation);
+
+	zend_try_unwinding {
+		op_array = zend_accel_declare_script(persistent_script, from_shared_memory);
+	} zend_catch_unwinding {
+		CG(compiled_filename) = orig_compiled_filename;
+		CG(in_compilation) = orig_in_compilation;
+	} zend_end_try_unwinding();
 
 	return op_array;
 }

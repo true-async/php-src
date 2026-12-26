@@ -2300,6 +2300,11 @@ typedef struct {
 	zend_async_scope_t *time_limit_scope;
 	/* It has passed while another coroutine ran. */
 	bool is_time_limit_passed;
+
+	/* See zend_try_unwinding: the call whose opcode runs the compiler, or NULL */
+	zend_execute_data *unwinding_frame;
+	/* The jump of a fatal error to zend_catch_unwinding is on its way. */
+	bool is_unwinding;
 } zend_async_globals_t;
 
 BEGIN_EXTERN_C()
@@ -2853,6 +2858,37 @@ ZEND_API bool zend_async_is_main_cancelled(void);
  * scheduler or the event loop, which run on the stack of any coroutine, nor one of a coroutine that the end of the
  * script unwinds. */
 ZEND_API bool zend_async_is_fatal_local(void);
+
+/**
+ * As zend_try, around code of the compiler. A fatal error of the compiler is a bailout out of every call of the
+ * coroutine, so that nothing is released of what they hold. In a coroutine that fails alone an error that the code raises
+ * itself, not a PHP function that it calls, comes to zend_catch_unwinding with an exit pending. The code puts back what
+ * it has left half done and returns, and the exit unwinds the coroutine, as after memory_limit. Any other bailout goes on.
+ */
+typedef struct {
+	zend_execute_data *outer_frame;
+	struct _zend_call_mark *call_marks;
+	zend_class_entry *linking_class;
+} zend_unwinding;
+
+#define zend_try_unwinding \
+	{ \
+		zend_unwinding __unwinding; \
+		zend_unwinding_begin(&__unwinding); \
+		zend_try {
+#define zend_catch_unwinding \
+		} zend_catch { \
+			zend_unwinding_caught(&__unwinding);
+#define zend_end_try_unwinding() \
+		} zend_end_try(); \
+		ZEND_ASYNC_G(unwinding_frame) = __unwinding.outer_frame; \
+	}
+
+ZEND_API void zend_unwinding_begin(zend_unwinding *unwinding);
+/* Throws the exit, or goes on with the bailout. */
+ZEND_API void zend_unwinding_caught(const zend_unwinding *unwinding);
+/* Before the bailout of a fatal error: true if it will come to zend_catch_unwinding. */
+ZEND_API bool zend_unwinding_starts(void);
 
 /* The time limit is one timer of the thread. In a coroutine that fails alone it is set for the request alone, and ends
  * with the scope of that request. */

@@ -1546,6 +1546,11 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 						zend_throw_unwind_exit();
 						break;
 					}
+					/* The compiler cannot return: the bailout ends where the exit can begin, see zend_try_unwinding. */
+					if (UNEXPECTED(is_local && zend_unwinding_starts())) {
+						zend_bailout();
+						return;
+					}
 					if (CG(in_compilation) && (type == E_COMPILE_ERROR || type == E_PARSE)) {
 						/* We bailout during compilation which may for example leave stale entries in CG(loop_var_stack).
 						 * If code is compiled during shutdown, we need to make sure the compiler is reset to a clean state,
