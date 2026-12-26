@@ -40,6 +40,8 @@ typedef enum {
 	ZEND_FIBER_FLAG_THREW     = 1 << 0,
 	ZEND_FIBER_FLAG_BAILOUT   = 1 << 1,
 	ZEND_FIBER_FLAG_DESTROYED = 1 << 2,
+	/* A memory-limit error unwinds the fiber, and then the code that runs it: see coroutine_entry_point(). */
+	ZEND_FIBER_FLAG_OOM       = 1 << 3,
 } zend_fiber_flag;
 
 typedef enum {

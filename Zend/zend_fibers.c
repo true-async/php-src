@@ -972,7 +972,21 @@ static zend_result zend_fiber_await(zend_fiber *fiber, zval *return_value)
 		NULL
 	);
 
-	if (!UNEXPECTED(zend_fiber_suspend_coroutine())) {
+	const bool is_resumed = zend_fiber_suspend_coroutine();
+
+	/* Forward bailout into the current coroutine, as zend_fiber_switch_to() does without coroutines. */
+	if (UNEXPECTED(fiber->flags & ZEND_FIBER_FLAG_BAILOUT)) {
+		fiber->caller_coroutine = NULL;
+		zend_async_waker_clean(current_coroutine);
+		zend_bailout();
+	}
+
+	if (UNEXPECTED(fiber->flags & ZEND_FIBER_FLAG_OOM)) {
+		fiber->flags &= ~ZEND_FIBER_FLAG_OOM;
+		EG(delayed_oom).state = ZEND_OOM_STATE_HANDLED;
+	}
+
+	if (!UNEXPECTED(is_resumed)) {
 		fiber->caller_coroutine = NULL;
 		if (fiber->stack_bottom) {
 			fiber->stack_bottom->prev_execute_data = NULL;
@@ -1147,13 +1161,17 @@ static void coroutine_entry_point(void)
 	}
 
 	/* Save root frame and link backtrace to caller. */
-	fiber->stack_bottom = EG(current_execute_data);
+	zend_execute_data *const root_frame = EG(current_execute_data);
+	fiber->stack_bottom = root_frame;
 	if (fiber->execute_data) {
 		fiber->stack_bottom->prev_execute_data = fiber->execute_data;
 		fiber->execute_data = NULL;
 	}
 
 	bool is_bailout = false;
+	/* Whoever has started or resumed the fiber waits: a fatal error is theirs, as without coroutines. Not one by which the
+	 * script ends already. */
+	volatile bool is_forwarded = false;
 	zend_object **exception_ptr = &EG(exception);
 	zend_object *prev_exception = NULL;
 	zend_object **prev_exception_ptr = &prev_exception;
@@ -1170,6 +1188,10 @@ static void coroutine_entry_point(void)
 			zend_object *object = fiber->fci.object;
 			fiber->fci.object = NULL;
 			OBJ_RELEASE(object);
+		}
+
+		if (UNEXPECTED(ZEND_HAS_OOM())) {
+			zend_handle_delayed_oom();
 		}
 	}
 	zend_catch
@@ -1225,7 +1247,20 @@ static void coroutine_entry_point(void)
 					ZEND_ASYNC_SHUTDOWN();
 				} else if (fiber) {
 					fiber->flags |= ZEND_FIBER_FLAG_THREW;
+
+					/* The state of the error goes along with the exit that unwinds: here it would end the script. */
+					if (UNEXPECTED(ZEND_HAS_OOM()) && zend_is_unwind_exit(exception)) {
+						fiber->flags |= ZEND_FIBER_FLAG_OOM;
+						EG(delayed_oom).state = ZEND_OOM_STATE_NONE;
+					}
 				}
+			}
+
+			if (UNEXPECTED(is_bailout) && !ZEND_COROUTINE_IS_BAILOUT(coroutine)) {
+				fiber->flags |= ZEND_FIBER_FLAG_BAILOUT;
+				is_forwarded = true;
+				/* Others may run before the caller. */
+				zend_bailout_survived(root_frame);
 			}
 
 			// Notify with result from coroutine->result
@@ -1266,7 +1301,7 @@ static void coroutine_entry_point(void)
 		}
 	}
 
-	if (is_bailout) {
+	if (is_bailout && !is_forwarded) {
 		zend_bailout();
 	}
 }
