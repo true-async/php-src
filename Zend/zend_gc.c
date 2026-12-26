@@ -2152,6 +2152,7 @@ static zend_coroutine_t* gc_spawn_destructors_coroutine(void)
 	}
 
 	coroutine->internal_entry = gc_destructors_coroutine;
+	ZEND_COROUTINE_SET_ANY_STACK(coroutine);
 	coroutine->event.info = gc_destructors_info;
 	coroutine->extended_data = NULL;
 	coroutine->extended_dispose = gc_destructors_coroutine_dispose;
@@ -2226,6 +2227,16 @@ static void zend_gc_coroutine(void)
 	GC_TRACE("GC coroutine finished");
 }
 
+/* The run has not started: there was no fiber for it, or it was cancelled. The next one may. */
+static void zend_gc_coroutine_dispose(zend_coroutine_t *coroutine)
+{
+	if (coroutine == GC_G(gc_coroutine) && !ZEND_COROUTINE_IS_STARTED(coroutine)) {
+		GC_G(gc_coroutine) = NULL;
+		GC_G(gc_scope) = NULL;
+		ZEND_COROUTINE_SET_EXCEPTION_HANDLED(coroutine);
+	}
+}
+
 static zend_string* zend_gc_coroutine_info(zend_async_event_t *event)
 {
 	return zend_coroutine_gen_info((zend_coroutine_t *) event, "zend_gc_coroutine");
@@ -2243,6 +2254,7 @@ static zend_always_inline zend_coroutine_t* new_gc_coroutine(void)
 
 	coroutine->internal_entry = zend_gc_coroutine;
 	coroutine->event.info = zend_gc_coroutine_info;
+	coroutine->extended_dispose = zend_gc_coroutine_dispose;
 
 	return coroutine;
 }
