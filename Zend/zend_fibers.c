@@ -122,6 +122,7 @@ typedef struct _zend_fiber_vm_state {
 	JMP_BUF *bailout;
 	zend_execute_data *unwinding_frame;
 	zend_fiber *active_fiber;
+	zend_call_mark *call_marks;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	void *stack_base;
 	void *stack_limit;
@@ -142,6 +143,7 @@ static zend_always_inline void zend_fiber_capture_vm_state(zend_fiber_vm_state *
 	state->bailout = EG(bailout);
 	state->unwinding_frame = ZEND_ASYNC_G(unwinding_frame);
 	state->active_fiber = EG(active_fiber);
+	state->call_marks = EG(call_marks);
 #ifdef ZEND_CHECK_STACK_LIMIT
 	state->stack_base = EG(stack_base);
 	state->stack_limit = EG(stack_limit);
@@ -162,6 +164,7 @@ static zend_always_inline void zend_fiber_restore_vm_state(zend_fiber_vm_state *
 	EG(bailout) = state->bailout;
 	ZEND_ASYNC_G(unwinding_frame) = state->unwinding_frame;
 	EG(active_fiber) = state->active_fiber;
+	EG(call_marks) = state->call_marks;
 #ifdef ZEND_CHECK_STACK_LIMIT
 	EG(stack_base) = state->stack_base;
 	EG(stack_limit) = state->stack_limit;
@@ -523,6 +526,8 @@ ZEND_API void zend_fiber_switch_context(zend_fiber_transfer *transfer)
 	EG(error_handling) = EH_NORMAL;
 	EG(exception_class) = NULL;
 	ZEND_ASYNC_G(unwinding_frame) = NULL;
+	/* The marks of this fiber stay on, as those of a call that a nested one interrupts. */
+	EG(call_marks) = NULL;
 
 	to->status = ZEND_FIBER_STATUS_RUNNING;
 
@@ -720,13 +725,7 @@ static zend_always_inline zend_fiber_transfer zend_fiber_switch_to(
 		ZVAL_NULL(&transfer.value);
 	}
 
-	/* The marks of this fiber stay on, as those of a call that a nested one interrupts. */
-	zend_call_mark *marks = EG(call_marks);
-	EG(call_marks) = NULL;
-
 	zend_fiber_switch_context(&transfer);
-
-	EG(call_marks) = marks;
 
 	/* Forward bailout into current fiber. */
 	if (UNEXPECTED(transfer.flags & ZEND_FIBER_TRANSFER_FLAG_BAILOUT)) {
