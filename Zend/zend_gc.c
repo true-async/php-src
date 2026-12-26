@@ -2247,6 +2247,22 @@ static zend_always_inline zend_coroutine_t* new_gc_coroutine(void)
 	return coroutine;
 }
 
+/* Whoever takes what a destructor throws, if not the script. The run began in some coroutine, and the garbage is that of
+ * any: a server takes it for all of its requests. */
+static zend_async_scope_t *gc_owner_scope(void)
+{
+	zend_async_scope_t *owner = NULL;
+
+	for (zend_async_scope_t *scope = ZEND_ASYNC_CURRENT_SCOPE; scope != NULL; scope = scope->parent_scope) {
+		if (ZEND_ASYNC_SCOPE_FAILS_ALONE(scope)) {
+			owner = scope;
+		}
+	}
+
+	/* No coroutine starts in one that is over. */
+	return owner != NULL && !ZEND_ASYNC_SCOPE_IS_CLOSED(owner) && !ZEND_ASYNC_SCOPE_IS_CANCELLED(owner) ? owner : NULL;
+}
+
 static zend_always_inline void start_gc_in_coroutine(void)
 {
 	GC_TRACE("Try to start GC in coroutine");
@@ -2254,7 +2270,7 @@ static zend_always_inline void start_gc_in_coroutine(void)
 	bool scope_created = false;
 
 	if (GC_G(gc_scope) == NULL) {
-		GC_G(gc_scope) = ZEND_ASYNC_NEW_SCOPE(NULL);
+		GC_G(gc_scope) = ZEND_ASYNC_NEW_SCOPE(gc_owner_scope());
 
 		if (UNEXPECTED(GC_G(gc_scope) == NULL)) {
 			zend_error_noreturn(E_ERROR, "Unable to create GC scope");
