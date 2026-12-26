@@ -220,10 +220,20 @@ ZEND_API ZEND_COLD void zend_throw_exception_internal(zend_object *exception) /*
 		if (exception && (exception->ce == zend_ce_parse_error || exception->ce == zend_ce_compile_error)) {
 			return;
 		}
-		/* A shutdown function, a destructor or an output callback has ended by it. A user exception handler that has not
-		 * run to its end is a failure. */
-		if (UNEXPECTED(zend_async_is_main_cancelled() && !zend_is_in_user_exception_handler())) {
+		/* A shutdown function, a destructor, an output callback or the user exception handler has ended by it. What has
+		 * ended the script is reported itself. */
+		if (UNEXPECTED(zend_async_is_main_cancelled())) {
+			if (zend_is_in_user_exception_handler()) {
+				EG(flags) |= EG_FLAGS_EXCEPTION_HANDLER_CUT_OFF;
+			}
 			zend_clear_exception();
+			return;
+		}
+		/* exit() in the handler of set_exception_handler(): the main coroutine ends by it as by an exit() of its own, and
+		 * the others run their finally blocks. Without a coroutine, or once the shutdown functions run, a bailout ends all. */
+		if (EG(exception) && zend_is_unwind_exit(EG(exception)) && !ZEND_HAS_OOM() && ZEND_ASYNC_CURRENT_COROUTINE != NULL
+				&& ZEND_COROUTINE_IS_MAIN(ZEND_ASYNC_CURRENT_COROUTINE) && !(EG(flags) & EG_FLAGS_IN_SHUTDOWN)
+				&& zend_is_in_user_exception_handler()) {
 			return;
 		}
 		if (EG(exception)) {

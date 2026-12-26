@@ -2096,7 +2096,8 @@ ZEND_API ZEND_COLD void zend_user_exception_handler(void) /* {{{ */
 
 	if (call_user_function(CG(function_table), NULL, &orig_user_exception_handler, &retval2, 1, params) == SUCCESS) {
 		zval_ptr_dtor(&retval2);
-		if (EG(exception)) {
+		/* An exit() is left to the caller, see zend_throw_exception_internal(). */
+		if (EG(exception) && !zend_is_unwind_exit(EG(exception))) {
 			OBJ_RELEASE(EG(exception));
 			EG(exception) = NULL;
 		}
@@ -2138,9 +2139,14 @@ ZEND_API zend_result zend_execute_script(int type, zval *retval, zend_file_handl
 			// If we are inside a coroutine,
 			// we do not call the final error handler,
 			// as the exception will be handled higher up in the method ZEND_ASYNC_RUN_SCHEDULER_AFTER_MAIN.
-			// No further file is executed, as after an exception that is reported here.
+			// No further file is executed, as after an exception that is reported here, nor if the script was told to end
+			// while the handler ran.
+			const zend_coroutine_t *coroutine = ZEND_ASYNC_CURRENT_COROUTINE;
+
 			if (EG(exception)) {
-				ret = ZEND_ASYNC_CURRENT_COROUTINE == NULL ? zend_exception_error(EG(exception), E_ERROR) : FAILURE;
+				ret = coroutine == NULL ? zend_exception_error(EG(exception), E_ERROR) : FAILURE;
+			} else if (coroutine != NULL && ZEND_COROUTINE_IS_CANCELLED(coroutine)) {
+				ret = FAILURE;
 			}
 		}
 		zend_destroy_static_vars(op_array);

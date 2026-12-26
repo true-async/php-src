@@ -382,6 +382,9 @@ struct _zend_executor_globals {
 #define EG_FLAGS_BEFORE_DESTRUCTORS		(1<<3)
 /* The script went on after a bailout, see zend_bailout_survived(). */
 #define EG_FLAGS_BAILOUT_SURVIVED		(1<<4)
+/* The end of the script has cut off the handler of set_exception_handler(). What has ended the script is a fatal error
+ * then, as an error in the handler is. The scheduler takes it back once it has reported that. */
+#define EG_FLAGS_EXCEPTION_HANDLER_CUT_OFF	(1<<5)
 
 struct _zend_ini_scanner_globals {
 	zend_file_handle *yy_in;
