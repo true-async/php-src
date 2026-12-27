@@ -616,6 +616,7 @@ static zend_op_array *zend_compile_ast_internal(int type)
 	}
 
 	zend_file_context_begin(&original_file_context);
+	CG(file_context).op_array = op_array;
 	zend_oparray_context_begin(&original_oparray_context, op_array);
 	zend_compile_top_stmt(CG(ast));
 	CG(zend_lineno) = last_lineno;
@@ -642,6 +643,8 @@ static zend_op_array *zend_compile(zend_function_type type)
 	HashTable *const original_memoized_exprs = CG(memoized_exprs);
 	const zend_memoize_mode original_memoize_mode = CG(memoize_mode);
 	const int original_short_circuiting_opnums = zend_stack_count(&CG(short_circuiting_opnums));
+	zend_compilation_start start;
+	zend_compilation_begin(&start);
 
 	CG(in_compilation) = 1;
 	CG(ast) = NULL;
@@ -654,6 +657,7 @@ static zend_op_array *zend_compile(zend_function_type type)
 	} zend_catch_unwinding {
 		/* Else the error came from the parser. */
 		if (CG(context).op_array != original_oparray_context.op_array) {
+			zend_compilation_discard(&start);
 			zend_oparray_context_end(&original_oparray_context);
 			zend_file_context_end(&original_file_context);
 		}
@@ -665,8 +669,6 @@ static zend_op_array *zend_compile(zend_function_type type)
 		CG(short_circuiting_opnums).top = original_short_circuiting_opnums;
 		zend_stack_clean(&CG(loop_var_stack), NULL, true);
 		zend_stack_clean(&CG(delayed_oplines_stack), NULL, true);
-		/* The compiler may have been about to replace a part that it has freed. The values in it are lost. */
-		CG(ast) = NULL;
 	} zend_end_try_unwinding();
 
 	zend_ast_destroy(CG(ast));

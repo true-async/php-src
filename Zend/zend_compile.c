@@ -420,8 +420,81 @@ void zend_file_context_begin(zend_file_context *prev_context) /* {{{ */
 	FC(has_bracketed_namespaces) = 0;
 	FC(declarables).ticks = 0;
 	zend_hash_init(&FC(seen_symbols), 8, NULL, NULL, 0);
+	FC(op_array) = NULL;
+	FC(function) = NULL;
 }
 /* }}} */
+
+void zend_compilation_begin(zend_compilation_start *start)
+{
+	start->functions = zend_hash_num_elements(CG(function_table));
+	start->classes = zend_hash_num_elements(CG(class_table));
+	start->arena = zend_arena_checkpoint(CG(arena));
+	start->active_class_entry = CG(active_class_entry);
+}
+
+/* The compiler only adds to a table, so what it has added is at the end, whatever a rehash has moved. */
+static Bucket *zend_last_added(HashTable *table)
+{
+	Bucket *bucket = table->arData + table->nNumUsed - 1;
+
+	while (Z_TYPE(bucket->val) == IS_UNDEF) {
+		bucket--;
+	}
+
+	return bucket;
+}
+
+void zend_compilation_discard(const zend_compilation_start *start)
+{
+	if (CG(active_class_entry) != NULL && CG(active_class_entry) != start->active_class_entry) {
+		zval class_zv;
+		ZVAL_PTR(&class_zv, CG(active_class_entry));
+		destroy_zend_class(&class_zv);
+	}
+
+	/* A property hook is in no table either until it is finished. */
+	if (CG(context).active_property_hook_kind != (zend_property_hook_kind)-1) {
+		destroy_op_array(CG(active_op_array));
+	}
+
+	if (FC(function) != NULL) {
+		destroy_op_array(FC(function));
+	}
+
+	if (FC(op_array) != NULL) {
+		/* Its operands may still be numbers of literals, so the attributes of constants cannot be found: they are lost. */
+		FC(op_array)->fn_flags &= ~ZEND_ACC_PTR_OPS;
+		destroy_op_array(FC(op_array));
+		efree_size(FC(op_array), sizeof(zend_op_array));
+	}
+
+	zend_ast_destroy(CG(ast));
+	CG(ast) = NULL;
+
+	/* An observer may keep what it has been told of. */
+	if (UNEXPECTED(zend_observer_function_declared_observed || zend_observer_class_linked_observed)) {
+		return;
+	}
+
+	/* A child class goes before its parent. */
+	while (zend_hash_num_elements(CG(class_table)) > start->classes) {
+		Bucket *bucket = zend_last_added(CG(class_table));
+		const zend_class_entry *ce = Z_PTR(bucket->val);
+
+		if (ZSTR_HAS_CE_CACHE(ce->name) && ZSTR_GET_CE_CACHE(ce->name) == ce) {
+			ZSTR_SET_CE_CACHE(ce->name, NULL);
+		}
+
+		zend_hash_del_bucket(CG(class_table), bucket);
+	}
+
+	while (zend_hash_num_elements(CG(function_table)) > start->functions) {
+		zend_hash_del_bucket(CG(function_table), zend_last_added(CG(function_table)));
+	}
+
+	zend_arena_release(&CG(arena), start->arena);
+}
 
 void zend_file_context_end(const zend_file_context *prev_context) /* {{{ */
 {
@@ -9196,6 +9269,10 @@ static zend_op_array *zend_compile_func_decl_ex(
 
 	init_op_array(op_array, ZEND_USER_FUNCTION, INITIAL_OP_ARRAY_SIZE);
 
+	if (level == FUNC_DECL_LEVEL_TOPLEVEL) {
+		FC(function) = op_array;
+	}
+
 	if (CG(compiler_options) & ZEND_COMPILE_PRELOAD) {
 		op_array->fn_flags |= ZEND_ACC_PRELOADED;
 	}
@@ -9373,6 +9450,8 @@ static zend_op_array *zend_compile_func_decl_ex(
 			CG(zend_lineno) = decl->start_lineno;
 			do_bind_function_error(lcname, op_array, true);
 		}
+
+		FC(function) = NULL;
 	}
 
 	/* put the implicit return on the really last line */
@@ -9434,8 +9513,6 @@ static void zend_compile_property_hooks(
 		zend_ast_decl *hook = (zend_ast_decl *) hooks->child[i];
 		zend_string *name = hook->name;
 		zend_ast *stmt_ast = hook->child[2];
-		zend_ast **return_type_ast_ptr = NULL;
-		zend_ast **value_type_ast_ptr = NULL;
 		CG(zend_lineno) = hook->start_lineno;
 
 		/* Non-private hooks are always public. This avoids having to copy the hook when inheriting
@@ -9498,8 +9575,8 @@ static void zend_compile_property_hooks(
 
 			hook->child[0] = zend_ast_create_list(0, ZEND_AST_PARAM_LIST);
 
-			return_type_ast_ptr = &hook->child[3];
-			*return_type_ast_ptr = prop_type_ast;
+			/* A copy: after a compile error the whole AST is destroyed, and each node must have one parent. */
+			hook->child[3] = prop_type_ast ? zend_ast_dup(prop_type_ast) : NULL;
 		} else if (hook_kind == ZEND_PROPERTY_HOOK_SET) {
 			if (hook->child[0]) {
 				const zend_ast_list *param_list = zend_ast_get_list(hook->child[0]);
@@ -9526,10 +9603,9 @@ static void zend_compile_property_hooks(
 			} else {
 				zend_ast *param_name_ast = zend_ast_create_zval_from_str(ZSTR_KNOWN(ZEND_STR_VALUE));
 				zend_ast *param = zend_ast_create(
-					ZEND_AST_PARAM, prop_type_ast, param_name_ast,
+					ZEND_AST_PARAM, prop_type_ast ? zend_ast_dup(prop_type_ast) : NULL, param_name_ast,
 					/* expr */ NULL, /* doc_comment */ NULL, /* attributes */ NULL,
 					/* hooks */ NULL);
-				value_type_ast_ptr = &param->child[0];
 				hook->child[0] = zend_ast_create_list(1, ZEND_AST_PARAM_LIST, param);
 			}
 			zend_ast *return_type = zend_ast_create(ZEND_AST_TYPE);
@@ -9572,13 +9648,6 @@ static void zend_compile_property_hooks(
 		}
 
 		zend_string_release(name);
-		/* Un-share type ASTs to avoid double-frees of zval nodes. */
-		if (return_type_ast_ptr) {
-			*return_type_ast_ptr = NULL;
-		}
-		if (value_type_ast_ptr) {
-			*value_type_ast_ptr = NULL;
-		}
 	}
 
 	ce->num_hooked_props++;
