@@ -1833,6 +1833,9 @@ struct _zend_coroutine_s {
 #define ZEND_COROUTINE_F_FAILS_ALONE (1u << 21) /* see ZEND_ASYNC_SCOPE_F_FAILS_ALONE */
 #define ZEND_COROUTINE_F_CUT_OFF \
 	(1u << 22) /* a fatal error has cut off calls of the coroutine: what they hold is never released */
+/* Work of the engine that nobody waits for with an exception. If no fiber can be made for it, it runs on the stack of
+ * the scheduler, where it cannot wait. Any other coroutine fails then. */
+#define ZEND_COROUTINE_F_ANY_STACK (1u << 23)
 
 #define ZEND_COROUTINE_IS_ZOMBIE(coroutine) \
 	(((coroutine)->event.flags & ZEND_COROUTINE_F_ZOMBIE) != 0)
@@ -1888,6 +1891,10 @@ struct _zend_coroutine_s {
 	((coroutine)->event.flags |= ZEND_COROUTINE_F_CUT_OFF)
 #define ZEND_COROUTINE_IS_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_IS_BAILOUT(&(coroutine)->event)
+#define ZEND_COROUTINE_IS_ANY_STACK(coroutine) \
+	(((coroutine)->event.flags & ZEND_COROUTINE_F_ANY_STACK) != 0)
+#define ZEND_COROUTINE_SET_ANY_STACK(coroutine) \
+	((coroutine)->event.flags |= ZEND_COROUTINE_F_ANY_STACK)
 #define ZEND_COROUTINE_SET_BAILOUT(coroutine) \
 	ZEND_ASYNC_EVENT_SET_BAILOUT(&(coroutine)->event)
 

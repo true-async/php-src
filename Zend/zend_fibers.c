@@ -1431,8 +1431,9 @@ static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 	if (UNEXPECTED(ZEND_ASYNC_IS_READY)) {
 		ZEND_ASYNC_SCHEDULER_LAUNCH();
 
-		if (UNEXPECTED(EG(exception))) {
-			return NULL;
+		/* The Fiber works as without TrueAsync, and start() throws if there is no stack for it. */
+		if (UNEXPECTED(EG(exception) && !ZEND_ASYNC_IS_ACTIVE)) {
+			zend_clear_exception();
 		}
 	}
 
@@ -1451,10 +1452,8 @@ static zend_object *zend_fiber_object_create(zend_class_entry *ce)
 		zend_async_scope_t *scope = ZEND_ASYNC_CURRENT_SCOPE;
 		zval options;
 		ZVAL_UNDEF(&options);
-		if (!scope->before_coroutine_enqueue(fiber->coroutine, scope, &options)) {
-			zval_ptr_dtor(&options);
-			return NULL;
-		}
+		/* The object must exist. An exception goes to the code that makes it. */
+		scope->before_coroutine_enqueue(fiber->coroutine, scope, &options);
 		zval_ptr_dtor(&options);
 	}
 
