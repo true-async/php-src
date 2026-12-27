@@ -119,7 +119,20 @@ typedef struct _zend_file_context {
 	HashTable *imports_const;
 
 	HashTable seen_symbols;
+
+	/* Unfinished, for zend_compilation_discard(): the script, and the top-level function that is being compiled or NULL.
+	 * Neither is in a table yet. */
+	zend_op_array *op_array;
+	zend_op_array *function;
 } zend_file_context;
+
+/* What the compiler has when it starts with a file */
+typedef struct _zend_compilation_start {
+	uint32_t functions;
+	uint32_t classes;
+	void *arena;
+	zend_class_entry *active_class_entry;
+} zend_compilation_start;
 
 typedef union _zend_parser_stack_elem {
 	zend_ast *ast;
@@ -894,6 +907,10 @@ void zend_init_compiler_data_structures(void);
 void zend_oparray_context_begin(zend_oparray_context *prev_context, zend_op_array *op_array);
 void zend_oparray_context_end(const zend_oparray_context *prev_context);
 void zend_file_context_begin(zend_file_context *prev_context);
+void zend_compilation_begin(zend_compilation_start *start);
+/* After a compile error in the middle of a file, which must not have run any code: takes back its functions and classes
+ * and frees what the compiler has made of it. The file context must be that of the file. */
+void zend_compilation_discard(const zend_compilation_start *start);
 void zend_file_context_end(const zend_file_context *prev_context);
 
 extern ZEND_API zend_op_array *(*zend_compile_file)(zend_file_handle *file_handle, int type);
